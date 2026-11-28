@@ -860,9 +860,25 @@ _gates_applicable() {
     _run_heading_for_success
 }
 
+# True when an operator (or auto) resume landed while this supervisor was still
+# winding down a run that had paused: `.resume_count` moved past the value this
+# run started with and the job is now ready/queued. The resumed run belongs to a
+# NEW supervisor, so this one must not gate, review or make any state
+# transition: it yields (event supervisor_yielded) and the operator's
+# pending_answer stays for the next run.
+_run_superseded_by_resume() {
+    local _now_count _st
+    _now_count=$(jq -r '.resume_count // 0' "$job_file" 2>/dev/null) || return 1
+    [ "$_now_count" != "${run_resume_count_at_start:-0}" ] || return 1
+    _st=$(jq -r '.state // ""' "$job_file" 2>/dev/null) || return 1
+    case "$_st" in ready|queued) return 0 ;; esac
+    return 1
+}
+
 # True when the last worker run is heading for success: not cancelled, exited
-# 0 (or reaped after its final result), not awaiting, and this supervisor still
-# owns the worker. Gates and the review wave only ever run on such a run.
+# 0 (or reaped after its final result), not awaiting, not superseded by a
+# resume, and this supervisor still owns the worker. Gates and the review wave
+# only ever run on such a run.
 _run_heading_for_success() {
     [ "${cancel_requested:-0}" -eq 0 ] || return 1
     if [ -n "${reaped_reason:-}" ]; then
@@ -871,6 +887,7 @@ _run_heading_for_success() {
         [ "${exit_code:-1}" = "0" ] || return 1
     fi
     [ "$(jq -r '.state // ""' "$job_file" 2>/dev/null)" != "awaiting" ] || return 1
+    ! _run_superseded_by_resume || return 1
     # Stale-supervisor guard: a newer worker owns the worktree.
     if [ -n "${worker_pid:-}" ] && \
        [ "$(jq -r '.worker_pid // 0' "$job_file" 2>/dev/null)" != "$worker_pid" ]; then
@@ -926,9 +943,10 @@ _gates_run_attempt() {
     crew_file=$(mktemp "${TMPDIR:-/tmp}/mother-crew.XXXXXX" 2>/dev/null) || return 0
     jq -c '.crew' "$job_file" >"$crew_file" 2>/dev/null || { rm -f "$crew_file"; return 0; }
     out_dir="$MOTHER_ROOT/crew/$id/gates/$attempt"
-    mkdir -p "$out_dir" 2>/dev/null && rm -f "${out_dir:?}"/*.log "${out_dir:?}"/*.excerpt
+    mkdir -p "$out_dir" 2>/dev/null && rm -f "${out_dir:?}"/*.log "${out_dir:?}"/*.excerpt "${out_dir:?}"/current.json
 
-    _job_update ".activity = \"gating\"" 2>/dev/null || true
+    _job_update ".activity = \"gating\" | .gates_live = $(jq -nc --argjson a "$attempt" --argjson m "$max_attempts" \
+        --arg ts "$started_at" --arg h "$head_sha" '{attempt: $a, max_attempts: $m, started_at: $ts, head_sha: $h}')" 2>/dev/null || true
     _append_event "gates_started" "$(jq -nc \
         --argjson attempt "$attempt" --argjson max "$max_attempts" --arg head "$head_sha" \
         --arg mode "$mode" --arg posture "$posture" --slurpfile crew "$crew_file" \
@@ -1002,7 +1020,7 @@ _gates_run_attempt() {
 
     # Worker mode: ship the attempt's logs and excerpts (artifact.put) before the result lands.
     _outbox_on && mother_outbox_artifact_tree "$id" "crew/$id/gates/$attempt"
-    _job_update ".gates = $gates_json | .activity = $restore_activity" 2>/dev/null || true
+    _job_update ".gates = $gates_json | .gates_live = null | .activity = $restore_activity" 2>/dev/null || true
     _gates_status=$(printf '%s' "$gates_json" | jq -r '.status // "incomplete"')
     return 0
 }
@@ -1302,6 +1320,7 @@ _gates_still_ours() {
         cancel_requested=1
         return 1
     fi
+    ! _run_superseded_by_resume || return 1
     if [ -n "${worker_pid:-}" ] && \
        [ "$(jq -r '.worker_pid // 0' "$job_file" 2>/dev/null)" != "$worker_pid" ]; then
         return 1
@@ -2518,7 +2537,7 @@ _install_core_job_helpers() {
                     | (if ((.needs_attention | objects | .reason) // \"\") == \"unpushed_commit\" then .needs_attention = null else . end)" ;;
         esac
         case "$new" in
-            running)    _job_update ".started_at = \"$(iso_now)\"" ;;
+            running)    _job_update ".started_at = \"$(iso_now)\" | (if (.limiter|type)==\"object\" then .limiter |= del(.wait) else . end)" ;;
             succeeded|failed|cancelled)
                         _job_update ".finished_at = \"$(iso_now)\""
                         _job_update ".force_start = null | .force_ignore_deps = null"
@@ -3758,7 +3777,7 @@ _runner_died_trap() {
         _transition failed "$(jq -nc --argjson rc "$rc" \
             '{reason: "runner_died_early", exit_code: $rc}')" 2>/dev/null || true
         # Died mid-gating or mid-fix: don't leave a terminal job looking like it is.
-        _job_update 'if .activity == "gating" or .activity == "gate_fix" then .activity = null else . end' 2>/dev/null || true
+        _job_update 'if .activity == "gating" or .activity == "gate_fix" then .activity = null else . end | .gates_live = null' 2>/dev/null || true
     fi
     # Stop the RWX sandbox first (idempotent; best-effort) — before the
     # main-dir restore switches the checkout away from the job branch.
@@ -3779,6 +3798,10 @@ case "$state" in
     ready|running) ;;
     *) echo "mother-run-job: job $id is $state, expected ready or running" >&2; exit 1 ;;
 esac
+
+# The job's resume counter as this run started: a later change (with the job back
+# in ready/queued) means a resume landed while this supervisor was winding down.
+run_resume_count_at_start=$(jq -r '.resume_count // 0' "$job_file" 2>/dev/null) || run_resume_count_at_start=0
 
 isolation=$(jq -r .isolation  "$job_file")
 branch=$(jq -r .branch        "$job_file")
@@ -4420,10 +4443,23 @@ fi
 # our own resources cleanly without touching state. The main-dir workspace
 # lock was already released above, so the resumed worker can re-acquire it.
 current_state=$(jq -r '.state' "$job_file" 2>/dev/null)
-if [ "$current_state" = "awaiting" ]; then
-    _append_event "worker_exited_paused" \
-        "$(jq -nc --arg pr "${pr_url:-}" '{pr_url: $pr}')"
-    _paused_reason=$(jq -r '.paused_reason // "user"' "$job_file" 2>/dev/null)
+_yielded_to_resume=0
+_run_superseded_by_resume && _yielded_to_resume=1
+if [ "$current_state" = "awaiting" ] || [ "$_yielded_to_resume" -eq 1 ]; then
+    if [ "$_yielded_to_resume" -eq 1 ]; then
+        # A resume landed while we were still winding down: the resumed run is a
+        # new supervisor's. Record this run's usage and step aside; no state write.
+        _paused_reason=resumed
+        _append_event "supervisor_yielded" \
+            "$(jq -nc --argjson at_start "${run_resume_count_at_start:-0}" \
+                --argjson now "$(jq -r '.resume_count // 0' "$job_file" 2>/dev/null || echo 0)" \
+                --argjson pid "$$" \
+                '{reason: "resumed", resume_count_at_start: $at_start, resume_count_now: $now, supervisor_pid: $pid}')"
+    else
+        _append_event "worker_exited_paused" \
+            "$(jq -nc --arg pr "${pr_url:-}" '{pr_url: $pr}')"
+        _paused_reason=$(jq -r '.paused_reason // "user"' "$job_file" 2>/dev/null)
+    fi
     mother_record_run_usage "$id" "paused" "$log_path" "$log_offset_at_spawn" "" \
         "${phase_agent:-cody}" "$usage_main_actor" "${last_run_kind:-worker}" \
         "$(jq -nc --arg model "$worker_model" --arg effort "$worker_effort" --arg tier "$current_tier" \
@@ -4435,7 +4471,11 @@ if [ "$current_state" = "awaiting" ]; then
     # The runner_died_early trap only fires while state == "running"; awaiting
     # is safe by virtue of that, but disarm anyway for clarity.
     trap - EXIT
-    echo "job $id paused (awaiting input)"
+    if [ "$_yielded_to_resume" -eq 1 ]; then
+        echo "job $id: resumed while winding down; supervisor yielding to the resumed run"
+    else
+        echo "job $id paused (awaiting input)"
+    fi
     exit 0
 fi
 
@@ -4542,7 +4582,7 @@ mkdir -p "$METRICS_DIR"
 # its own terminal transition. We do NOT delete the marker file here because
 # it may already belong to the active run.
 _final_wpid=$(jq -r '.worker_pid // 0' "$job_file" 2>/dev/null)
-if [ "$_final_wpid" != "$worker_pid" ]; then
+if [ "$_final_wpid" != "$worker_pid" ] || _run_superseded_by_resume; then
     rm -f "$wrapper"
     trap - EXIT
     echo "job $id: stale supervisor exiting (active worker_pid=$_final_wpid, ours=$worker_pid)"

@@ -303,7 +303,7 @@ _job_transition() {
             _job_update "$id" ".failure_reason = null" ;;
     esac
     case "$new" in
-        running)    _job_update "$id" ".started_at = \"$(_iso_now)\"" ;;
+        running)    _job_update "$id" ".started_at = \"$(_iso_now)\" | (if (.limiter|type)==\"object\" then .limiter |= del(.wait) else . end)" ;;
         succeeded|failed|cancelled)
                     _job_update "$id" ".finished_at = \"$(_iso_now)\""
                     _job_update "$id" ".force_start = null | .force_ignore_deps = null"
@@ -369,6 +369,58 @@ _file_mtime() {
     m=$(stat -c %Y "$1" 2>/dev/null) && [ -n "$m" ] && { echo "$m"; return 0; }
     m=$(stat -f %m "$1" 2>/dev/null) && [ -n "$m" ] && { echo "$m"; return 0; }
     echo 0
+}
+
+# mother_supervisor_pid_for_job <job_id> [--prune]: print the pid of a live supervisor entry
+# (runner/children/<pid>.json) for the job and return 0; return 1 when there is none. An entry
+# whose file is older than MOTHER_SUPERVISOR_STALE_S (default 900) and whose pid is no longer a
+# `mother-run-job` process is a reused pid and is not counted. When `ps` cannot say what the pid
+# is, the entry is trusted (alive). A pure read unless --prune is given: only then is a reused-pid
+# entry deleted (reported on stderr, not via the runner's _log).
+mother_supervisor_pid_for_job() {
+    local job_id="$1" prune=0 f pid jid cmd tok age is_run children_dir
+    [ "${2:-}" = "--prune" ] && prune=1
+    children_dir="${CHILDREN_DIR:-$RUNNER_DIR/children}"
+    [ -n "$job_id" ] || return 1
+    # One grep narrows the candidates (entries are tiny; the id is the unique key), so a caller
+    # that asks about every job does not fork jq per entry per job.
+    for f in $(grep -lF -- "$job_id" "$children_dir"/*.json 2>/dev/null); do
+        [ -f "$f" ] || continue
+        pid="$(basename "$f" .json)"
+        jid="$(jq -r '.job_id // empty' "$f" 2>/dev/null)"
+        [ "$jid" = "$job_id" ] || continue
+        kill -0 "$pid" 2>/dev/null || continue
+        age=$(( $(date +%s) - $(_file_mtime "$f") ))
+        if [ "$age" -gt "${MOTHER_SUPERVISOR_STALE_S:-900}" ] && cmd=$(ps -o command= -p "$pid" 2>/dev/null) && [ -n "$cmd" ]; then
+            is_run=0
+            set -f; for tok in $cmd; do [ "${tok##*/}" = "mother-run-job" ] && is_run=1; done; set +f
+            if [ "$is_run" -eq 0 ]; then
+                if [ "$prune" -eq 1 ]; then
+                    echo "clearing supervisor entry $pid for $job_id: pid reused by another process (entry ${age}s old)" >&2
+                    rm -f "$f"
+                fi
+                continue
+            fi
+        fi
+        echo "$pid"
+        return 0
+    done
+    return 1
+}
+
+# mother_job_is_leased <job_id>: true while a worker-path job has a pending dispatch request or an
+# offered/active lease (worker mode; a no-op for legacy jobs).
+mother_job_is_leased() {
+    local runner_dir="${RUNNER_DIR:-}" dispatch_dir leases_dir active_dir
+    leases_dir="${LEASES_DIR:-$runner_dir/leases}"
+    dispatch_dir="${DISPATCH_DIR:-$runner_dir/dispatch}"
+    active_dir="${ACTIVE_DIR:-$leases_dir/active}"
+    [ -f "$dispatch_dir/$1.json" ] && return 0
+    [ -e "$active_dir/$1" ] || return 1
+    case "$(jq -r '.state // empty' "$leases_dir/$1.json" 2>/dev/null)" in
+        offered|active) return 0 ;;
+    esac
+    return 1
 }
 
 # _quota_normalize <file> <bishop|cache>: print the normalized windows as

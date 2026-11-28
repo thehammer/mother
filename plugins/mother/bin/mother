@@ -4372,6 +4372,7 @@ cmd_resume() {
         | .operator_hold = null
         | .auto_retry_count = 0
         | .not_before = null | .backoff_count = null | .backoff_first_at = null
+        | (if (.limiter|type) == "object" then .limiter |= del(.wait) else . end)
         | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "unpushed_commit")) then .needs_attention = null else . end)
         | .state = "ready"
         | '"$(_decision_resume_jq "$decision_kind")"'
@@ -4385,6 +4386,10 @@ cmd_resume() {
         "$(jq -nc --arg a "$answer" --arg o "$option" --arg s "$source" \
             '{answer: $a, option: (if $o == "" then null else $o end), source: $s}')"
     echo "$id: awaiting -> ready (worker will spawn on next daemon tick)"
+    local _sv_pid
+    if _sv_pid=$(mother_supervisor_pid_for_job "$id" 2>/dev/null); then
+        echo "note: the previous run of $id is still winding down (supervisor pid $_sv_pid); the resumed run starts when it exits."
+    fi
 }
 
 # _resume_write_locked <id> <jq> <answer> <option> <source> <session> <agent>: the single atomic write of

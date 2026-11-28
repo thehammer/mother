@@ -53,6 +53,8 @@ source "$MOTHER_LIB_DIR/state.sh"
 # shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/attention.sh" ]     && source "$MOTHER_LIB_DIR/attention.sh"
 # shellcheck source=/dev/null
+[ -r "$MOTHER_LIB_DIR/status_line.sh" ]   && source "$MOTHER_LIB_DIR/status_line.sh"
+# shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/notify.sh" ]        && source "$MOTHER_LIB_DIR/notify.sh"
 # shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/autostash.sh" ]     && source "$MOTHER_LIB_DIR/autostash.sh"
@@ -294,14 +296,7 @@ _leased_job_ids() {
     done
 }
 
-_job_is_leased() {
-    [ -f "$DISPATCH_DIR/$1.json" ] && return 0
-    [ -e "$ACTIVE_DIR/$1" ] || return 1
-    case "$(jq -r '.state // empty' "$LEASES_DIR/$1.json" 2>/dev/null)" in
-        offered|active) return 0 ;;
-    esac
-    return 1
-}
+_job_is_leased() { mother_job_is_leased "$1"; }
 
 # Supervisor liveness check, used by the reaper to avoid racing the
 # in-process supervisor's terminal transition. CHILDREN_DIR tracks the
@@ -325,27 +320,13 @@ _supervisor_alive_for_job() {
 # `mother-run-job` process is a reused pid: the entry is cleared and not counted.
 # When `ps` cannot say what the pid is, the entry is trusted (alive).
 _supervisor_pid_for_job() {
-    local job_id="$1" f pid jid cmd tok age is_run
-    for f in "$CHILDREN_DIR"/*.json; do
-        [ -f "$f" ] || continue
-        pid="$(basename "$f" .json)"
-        jid="$(jq -r '.job_id // empty' "$f" 2>/dev/null)"
-        [ "$jid" = "$job_id" ] || continue
-        kill -0 "$pid" 2>/dev/null || continue
-        age=$(( $(date +%s) - $(_file_mtime "$f") ))
-        if [ "$age" -gt "${MOTHER_SUPERVISOR_STALE_S:-900}" ] && cmd=$(ps -o command= -p "$pid" 2>/dev/null) && [ -n "$cmd" ]; then
-            is_run=0
-            set -f; for tok in $cmd; do [ "${tok##*/}" = "mother-run-job" ] && is_run=1; done; set +f
-            if [ "$is_run" -eq 0 ]; then
-                _log "clearing supervisor entry $pid for $job_id: pid reused by another process (entry ${age}s old)"
-                rm -f "$f"
-                continue
-            fi
-        fi
-        echo "$pid"
-        return 0
-    done
-    return 1
+    local errf pid rc note
+    errf=$(mktemp "${TMPDIR:-/tmp}/mother-svpid.XXXXXX" 2>/dev/null) || { mother_supervisor_pid_for_job "$1" 2>/dev/null; return; }
+    pid=$(mother_supervisor_pid_for_job "$1" --prune 2>"$errf"); rc=$?
+    note=$(cat "$errf" 2>/dev/null); rm -f "$errf"
+    [ -z "$note" ] || _log "$note"
+    [ "$rc" -eq 0 ] && printf '%s\n' "$pid"
+    return "$rc"
 }
 
 # _note_waiting_on_supervisor <job_id>: a job is being held back by a supervisor
@@ -1672,6 +1653,56 @@ _maybe_progress_tick() {
     _run_progress_bounded progress-tick
 }
 
+# ---------- status lines (for clients that do not shell out per job) ----------
+
+# _write_status_lines: publish $RUNNER_DIR/status-lines.json = {updated_at, jobs: {<id>: <status object>}}
+# for every non-terminal job, plus terminal jobs that still have a live supervisor (the ones the
+# "supervisor outlived the job" warning is about). The object is lib/status_line.sh's own derivation,
+# the same one `mother list` and `mother status <id>` print. A pure read of local state: no gh, and it
+# never writes a job document. The broker overlays it onto its snapshot records.
+_write_status_lines() {
+    local f jf id block="null" tmp lines_file now_iso seen=" " cf jid
+    lines_file=$(mktemp "${TMPDIR:-/tmp}/mother-status-lines.XXXXXX" 2>/dev/null) || return 1
+    local jobs_list
+    jobs_list=$(jq -r 'select(.state != "succeeded" and .state != "failed" and .state != "cancelled") | input_filename' \
+        "$JOBS_DIR"/*.json 2>/dev/null) || jobs_list=""
+    # Terminal jobs with a live supervisor.
+    for cf in "$CHILDREN_DIR"/*.json; do
+        [ -f "$cf" ] || continue
+        jid=$(jq -r '.job_id // empty' "$cf" 2>/dev/null) || continue
+        [ -n "$jid" ] && [ -f "$JOBS_DIR/$jid.json" ] || continue
+        jobs_list="$jobs_list"$'\n'"$JOBS_DIR/$jid.json"
+    done
+    if [ -n "$jobs_list" ] && [ -n "$(jq -r 'select(.state == "ready" or .state == "queued") | .id' $(printf '%s\n' "$jobs_list" | sort -u) 2>/dev/null | head -1)" ]; then
+        block=$("$MOTHER_BIN_DIR/mother-limiter" status --json --root "$MOTHER_ROOT" 2>/dev/null </dev/null) || block="null"
+        printf '%s' "$block" | jq -e 'type == "object" and .v == 1' >/dev/null 2>&1 || block="null"
+    fi
+    while IFS= read -r jf; do
+        [ -n "$jf" ] && [ -f "$jf" ] || continue
+        id=$(basename "$jf" .json)
+        case "$seen" in *" $id "*) continue ;; esac
+        seen="$seen$id "
+        mother_job_status_json "$jf" "$block" | jq -c --arg id "$id" '{id: $id, s: .}' >>"$lines_file" 2>/dev/null || true
+    done < <(printf '%s\n' "$jobs_list" | sort -u)
+    now_iso=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    tmp=$(jq -cs --arg ts "$now_iso" '{updated_at: $ts, jobs: (map({key: .id, value: .s}) | from_entries)}' "$lines_file" 2>/dev/null) || tmp=""
+    rm -f "$lines_file"
+    [ -n "$tmp" ] || return 1
+    _atomic_write "$RUNNER_DIR/status-lines.json" "$tmp"
+}
+
+# _maybe_write_status_lines: every MOTHER_STATUS_LINES_INTERVAL seconds (default 15). Never fails the loop.
+_maybe_write_status_lines() {
+    type mother_job_status_json >/dev/null 2>&1 || return 0
+    local now last marker="$RUNNER_DIR/last-status-lines.ts"
+    now=$(date +%s)
+    last=$(_read_epoch_marker "$marker")
+    [ $((now - last)) -ge "${MOTHER_STATUS_LINES_INTERVAL:-15}" ] || return 0
+    echo "$now" > "$marker"
+    _write_status_lines 2>/dev/null || _log "status-lines: refresh failed"
+    return 0
+}
+
 # ---------- backpressure limiter (observe-only) ----------
 
 # _limiter_fault <why> — record that a limiter tick failed; dispatch carries on regardless.
@@ -2918,7 +2949,7 @@ _run_pipeline_job() {
 # the low-disk guard (low disk: nothing new starts; running jobs are untouched).
 _RATELIMIT_ANNOUNCED=0
 
-# _write_dispatch_last <paused> <over_cap> <low_disk> <spawned ids> <skipped ids> [enforcing] — what this
+# _write_dispatch_last <paused> <over_cap> <low_disk> <spawned ids> <skipped ids> [enforcing] [drained] [supervisor_wait ids] — what this
 # dispatch pass did, for the limiter's observe-only decision log. Read by mother-limiter only;
 # nothing in dispatch reads it.
 _write_dispatch_last() {
@@ -2937,10 +2968,12 @@ _write_dispatch_last() {
         --arg spawned "$4" --arg skipped "$5" \
         --argjson enforcing "$([ "${6:-0}" = 1 ] && echo true || echo false)" \
         --argjson drained "$([ "${7:-0}" = 1 ] && echo true || echo false)" \
+        --arg svwait "${8:-}" \
         --argjson wf "$wf" \
         '{ts: $ts, running: $running, ceiling: $ceiling, ratelimit_paused: $paused, quota_over_cap: $over,
           low_disk: $low, enforcing: $enforcing, drained: $drained, spawned: ($spawned | split(" ") | map(select(length > 0))),
-          skipped: ($skipped | split(" ") | map(select(length > 0)))} + $wf' \
+          skipped: ($skipped | split(" ") | map(select(length > 0))),
+          supervisor_wait: ($svwait | split(" ") | map(select(length > 0)))} + $wf' \
         > "$RUNNER_DIR/dispatch-last.json.tmp.$$" 2>/dev/null \
         && mv "$RUNNER_DIR/dispatch-last.json.tmp.$$" "$RUNNER_DIR/dispatch-last.json" \
         || rm -f "$RUNNER_DIR/dispatch-last.json.tmp.$$"
@@ -2959,7 +2992,7 @@ _dispatch_drained() {
 }
 
 _dispatch_ready_jobs() {
-    local picker=_pick_next_ready over_cap=0 next paused=0 low_disk=0 spawned="" skipped="" drained=0
+    local picker=_pick_next_ready over_cap=0 next paused=0 low_disk=0 spawned="" skipped="" drained=0 sv_wait=""
     _dispatch_drained && drained=1
     local limit="$MOTHER_CONCURRENCY" enforcing=0 allowed
     _DISPATCH_SKIP=""
@@ -3001,6 +3034,7 @@ _dispatch_ready_jobs() {
             _note_waiting_on_supervisor "$next"
             _DISPATCH_SKIP="$_DISPATCH_SKIP $next"
             skipped="$skipped $next"
+            sv_wait="$sv_wait $next"
             continue
         fi
         _disk_dispatch_ok "$next" || { low_disk=1; break; }
@@ -3016,7 +3050,7 @@ _dispatch_ready_jobs() {
     done
     _DISPATCH_SKIP=""
     _LIMITER_ADMIT=""
-    _write_dispatch_last "$paused" "$over_cap" "$low_disk" "$spawned" "$skipped" "$enforcing" "$drained" || true
+    _write_dispatch_last "$paused" "$over_cap" "$low_disk" "$spawned" "$skipped" "$enforcing" "$drained" "$sv_wait" || true
     [ "$over_cap" -eq 1 ] && _maybe_pause_running
     return 0
 }
@@ -3051,6 +3085,7 @@ _loop() {
         _maybe_archive
         _maybe_refresh_attention
         _maybe_progress_tick
+        _maybe_write_status_lines
         _notify_awaiting
         # Sleep in short slices so signal handling is responsive.
         local slept=0
@@ -3229,6 +3264,13 @@ case "${1:-}" in
         # last-progress.ts marker. Used by progress.bats.
         # Usage: mother-runner --progress-tick
         _maybe_progress_tick
+        exit 0
+        ;;
+    --status-lines-tick)
+        # Test entry point: run one _maybe_write_status_lines pass and exit without starting
+        # the daemon loop (MOTHER_STATUS_LINES_INTERVAL=0 = always). Used by status_line.bats.
+        # Usage: mother-runner --status-lines-tick
+        _maybe_write_status_lines
         exit 0
         ;;
     --notify-tick)
