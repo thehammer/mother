@@ -107,7 +107,6 @@ teardown() {
     # could only partially reach (see the doc comment on _docker_reachable
     # for why: killing the probe's immediate pid does not reach a stuck
     # grandchild it may have spawned).
-    pkill -f "$_MOCK_BIN/docker" 2>/dev/null || true
     teardown_mother_env
 }
 
@@ -196,4 +195,63 @@ teardown() {
 
     [ "$status" -eq 2 ]
     [ "$elapsed" -lt 5 ]
+}
+
+# Fake docker that logs each call and fails.
+_install_counting_docker() {
+    {
+        echo '#!/usr/bin/env bash'
+        echo "echo \"\$1\" >> \"$MOTHER_ROOT/docker-calls\""
+        echo 'exit 1'
+    } > "$_MOCK_BIN/docker"
+    chmod +x "$_MOCK_BIN/docker"
+}
+
+@test "_docker_reachable: repeated calls within the TTL probe docker once" {
+    _install_counting_docker
+    _run_teardown_fn '_docker_reachable || true; _docker_reachable || true; _docker_reachable || true'
+    [ "$(wc -l < "$MOTHER_ROOT/docker-calls" | tr -d ' ')" = "1" ]
+}
+
+@test "_docker_reachable: a cached unreachable result stays unreachable" {
+    _install_counting_docker
+    _run_teardown_fn '_docker_reachable; _docker_reachable'
+    [ "$status" -eq 1 ]
+    [ "$(wc -l < "$MOTHER_ROOT/docker-calls" | tr -d ' ')" = "1" ]
+}
+
+# Fake docker whose `info` succeeds and is logged.
+_install_counting_ok_docker() {
+    {
+        echo '#!/usr/bin/env bash'
+        echo "echo \"\$1\" >> \"$MOTHER_ROOT/docker-calls\""
+        echo 'exit 0'
+    } > "$_MOCK_BIN/docker"
+    chmod +x "$_MOCK_BIN/docker"
+}
+
+@test "_docker_reachable: a cached reachable result is reused within the TTL and re-probed after it" {
+    _install_counting_ok_docker
+    export MOTHER_DOCKER_PROBE_CACHE=2
+    _run_teardown_fn '_docker_reachable; _docker_reachable; _docker_reachable'
+    [ "$status" -eq 0 ]
+    [ "$(wc -l < "$MOTHER_ROOT/docker-calls" | tr -d ' ')" = "1" ]
+    : > "$MOTHER_ROOT/docker-calls"
+    _run_teardown_fn '_docker_reachable; sleep 3; _docker_reachable'
+    [ "$status" -eq 0 ]
+    [ "$(wc -l < "$MOTHER_ROOT/docker-calls" | tr -d ' ')" = "2" ]
+}
+
+@test "_docker_reachable: MOTHER_DOCKER_PROBE_CACHE=0 probes every time" {
+    _install_counting_docker
+    export MOTHER_DOCKER_PROBE_CACHE=0
+    _run_teardown_fn '_docker_reachable || true; _docker_reachable || true; _docker_reachable || true'
+    [ "$(wc -l < "$MOTHER_ROOT/docker-calls" | tr -d ' ')" = "3" ]
+}
+
+@test "_docker_reachable: a cached result is re-probed after the TTL" {
+    _install_counting_docker
+    export MOTHER_DOCKER_PROBE_CACHE=1
+    _run_teardown_fn '_docker_reachable || true; sleep 2; _docker_reachable || true'
+    [ "$(wc -l < "$MOTHER_ROOT/docker-calls" | tr -d ' ')" = "2" ]
 }

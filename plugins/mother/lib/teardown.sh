@@ -250,7 +250,27 @@ _teardown_race_check() {
 # radius — 5s default here vs. 300s at the sweep level): killing the probe
 # frees this caller, but cannot reach a stuck `docker info` grandchild the
 # probe itself spawned. Reaping that grandchild is out of scope here.
+#
+# The result (both outcomes) is memoized per process for MOTHER_DOCKER_PROBE_CACHE
+# seconds (default 30; 0 disables), so draining N pending teardowns with Docker
+# down runs `docker info` once instead of N times.
+_DOCKER_PROBE_AT=""
+_DOCKER_PROBE_RESULT=""
 _docker_reachable() {
+    local ttl="${MOTHER_DOCKER_PROBE_CACHE:-30}" now
+    case "$ttl" in ''|*[!0-9]*) ttl=30 ;; esac
+    if [ "$ttl" -gt 0 ]; then
+        now=$(date +%s)
+        if [ -n "$_DOCKER_PROBE_AT" ] && [ $((now - _DOCKER_PROBE_AT)) -lt "$ttl" ]; then
+            return "$_DOCKER_PROBE_RESULT"
+        fi
+    fi
+    if _docker_probe; then _DOCKER_PROBE_RESULT=0; else _DOCKER_PROBE_RESULT=1; fi
+    _DOCKER_PROBE_AT=$(date +%s)
+    return "$_DOCKER_PROBE_RESULT"
+}
+
+_docker_probe() {
     ( docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 ) &
     local probe_pid=$!
     ( sleep "${MOTHER_DOCKER_PROBE_TIMEOUT:-5}"; kill -9 "$probe_pid" 2>/dev/null ) &

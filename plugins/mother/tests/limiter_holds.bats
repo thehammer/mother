@@ -658,7 +658,12 @@ _turn_starts() { grep -c '^turn_start' "$MOCK_CLAUDE_TURN_LOG" 2>/dev/null || tr
     _hold_flag r21 backoff "cut"
     _wait_for 20 _has_event r21 held
     # the supervisor's atomic write goes through <job>.json.tmp.<its pid>: a directory there makes every write fail at once
-    mkdir "$JOBS_DIR/r21.json.tmp.$SUP_PID"
+    # (the supervisor may hold a plain file at that path for an instant mid-write, so retry until the directory wins)
+    local _i=0
+    until mkdir "$JOBS_DIR/r21.json.tmp.$SUP_PID" 2>/dev/null; do
+        _i=$((_i + 1)); [ "$_i" -lt 100 ] || { echo "could not create the blocking directory" >&2; return 1; }
+        sleep 0.05
+    done
     sleep 10                                     # grace passes; each park attempt fails to write
     [ "$(_jf r21 .state)" = "running" ]
     ! _has_event r21 paused_for_limiter
