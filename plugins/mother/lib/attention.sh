@@ -422,6 +422,35 @@ _attention_limiter_items() {
     fi
 }
 
+# ---------- supervisors that outlived their job's state ----------
+
+# `supervisor_outlived`: a live supervisor (runner/children entry) for a job that is no longer
+# `running`, for more than MOTHER_SUPERVISOR_OUTLIVE_WARN_S (default 600). That is how a resume
+# issued while the old supervisor was still gating sat unnoticed for 40 minutes. Local state only
+# (the children entries and the job files); the derivation is the status line's own, so the text
+# and this item can never disagree.
+_attention_supervisor_items() {
+    type mother_job_status_json >/dev/null 2>&1 || return 0
+    local cf jid jf
+    for cf in "${CHILDREN_DIR:-$RUNNER_DIR/children}"/*.json; do
+        [ -f "$cf" ] || continue
+        jid=$(jq -r '.job_id // empty' "$cf" 2>/dev/null) || continue
+        [ -n "$jid" ] || continue
+        jf=$(_job_path "$jid")
+        [ -f "$jf" ] || continue
+        [ "$(jq -r '.state // ""' "$jf" 2>/dev/null)" != "running" ] || continue
+        mother_job_status_json "$jf" | jq -c --argjson warn "${MOTHER_SUPERVISOR_OUTLIVE_WARN_S:-600}" \
+            --argjson now "$(date +%s)" --slurpfile job "$jf" '
+            select(.outlived_s != null and .outlived_s > $warn)
+            | $job[0] as $j
+            | {kind: "supervisor_outlived", job_id: $j.id, repo: ($j.repo // ""), branch: ($j.branch // ""),
+               reason: ("supervisor pid \(.supervisor_pid) still alive \((.outlived_s / 60) | floor) min after the job\u0027s \($j.state) state began"),
+               since: (($now - .outlived_s) | todate),
+               detail: {supervisor_pid: .supervisor_pid, job_state: $j.state, outlived_s: .outlived_s},
+               hint: ("mother status " + $j.id)}' 2>/dev/null
+    done
+}
+
 # ---------- public ----------
 
 # mother_attention_items — print the needs-attention list as a JSON array.
@@ -431,6 +460,7 @@ mother_attention_items() {
       _attention_low_disk_items
       _attention_drain_items
       _attention_job_items
+      _attention_supervisor_items
       _attention_reason_items
       _attention_adherence_loop_items
       _attention_stash_items
@@ -452,18 +482,40 @@ mother_attention_write() {
     _atomic_write "$MOTHER_ROOT/attention.json" "$items"
 }
 
-# mother_attention_render_text <items_json> — human rendering used by `mother status`.
+# mother_attention_render_text <items_json> [--all] — human rendering used by `mother status`.
+#
+# Text only: --format json, attention.json and the ⚑N count are not affected by what is rendered here.
+# Default view: the heading keeps the true count; items are listed newest first (by `since`) and two
+# kinds that pile up by the hundreds are collapsed into one counted line each so they cannot bury the
+# real items: teardown stalls waiting on Docker (docker_unreachable*) and PRs open past the stale
+# threshold. `--all` renders every item, in list order.
 mother_attention_render_text() {
-    local items="$1" n
+    local items="$1" all="${2:-}" n
     n=$(printf '%s' "$items" | jq '[.[] | select(.detail.acked != true)] | length')
     echo "=== needs attention ($n) ==="
     if [ "$(printf '%s' "$items" | jq 'length')" = "0" ]; then
         echo "  (nothing needs attention)"
         return 0
     fi
-    printf '%s' "$items" | jq -r '.[] |
-        "  [" + .kind + "] " + (if .job_id != "" then .job_id else "-" end)
-        + (if .reason != "" then " — " + .reason else "" end)
-        + (if .detail.acked == true then " (acked)" else "" end)
-        + "\n      " + .hint'
+    printf '%s' "$items" | jq -r --arg all "$all" --argjson days "${MOTHER_TEARDOWN_PR_OPEN_ATTENTION_DAYS:-7}" '
+        def line:
+            "  [" + .kind + "] " + (if .job_id != "" then .job_id else "-" end)
+            + (if .reason != "" then " — " + .reason else "" end)
+            + (if .detail.acked == true then " (acked)" else "" end)
+            + "\n      " + .hint;
+        def docker: .kind == "teardown_stalled" and ((.reason // "") | startswith("docker_unreachable"));
+        def stale: .kind == "pr_open_stale";
+        if $all == "--all" then .[] | line
+        else
+            ([.[] | select((docker | not) and (stale | not))] | sort_by((.since // "") | tostring) | reverse) as $rest
+            | [.[] | select(docker)] as $d
+            | [.[] | select(stale)] as $p
+            | ($rest[] | line),
+              (if ($d | length) > 0 then
+                  "  [teardown_stalled] \($d | length) teardown\(if ($d | length) == 1 then "" else "s" end) waiting on Docker (docker_unreachable…) — mother teardowns"
+               else empty end),
+              (if ($p | length) > 0 then
+                  "  [pr_open_stale] \($p | length) PR\(if ($p | length) == 1 then "" else "s" end) open more than \($days) days (oldest \([$p[].detail.age_days // 0] | max) d) — mother status --all"
+               else empty end)
+        end'
 }

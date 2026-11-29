@@ -70,6 +70,8 @@ source "$MOTHER_LIB_DIR/state.sh"
 # shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/attention.sh" ]     && source "$MOTHER_LIB_DIR/attention.sh"
 # shellcheck source=/dev/null
+[ -r "$MOTHER_LIB_DIR/status_line.sh" ]   && source "$MOTHER_LIB_DIR/status_line.sh"
+# shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/failure-route.sh" ]  && source "$MOTHER_LIB_DIR/failure-route.sh"
 # shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/decision.sh" ]      && source "$MOTHER_LIB_DIR/decision.sh"
@@ -1101,17 +1103,26 @@ cmd_list() {
     ')
 
     local pmap; pmap=$(_progress_map)
+    # The limiter block (concurrency numbers for the status line) is only needed when some job is
+    # waiting to start; compute it once per invocation, never per job.
+    local _lblock="null"
+    if [ "$(echo "$rows" | jq '[.[] | select(.state == "ready" or .state == "queued")] | length')" != "0" ]; then
+        _lblock=$(_limiter_block_json)
+    fi
 
     if [ "$format" = "json" ]; then
         # Attach derived keys: `attention_reasons` on every job (typed
-        # attention, see lib/attention.sh) and, for pipeline jobs and jobs with
-        # a review wave (HC-14), `cycles`.
+        # attention, see lib/attention.sh), `status_line` / `status_facts` (the one
+        # plain "what is this job doing" line, see lib/status_line.sh) and, for
+        # pipeline jobs and jobs with a review wave (HC-14), `cycles`.
         echo "$rows" | jq -c '.[]' | while IFS= read -r job_json; do
-            local kind job_id reasons cycles
+            local kind job_id reasons cycles sfacts
             kind=$(printf '%s' "$job_json" | jq -r '.kind // ""' 2>/dev/null) || kind=""
             job_id=$(printf '%s' "$job_json" | jq -r '.id' 2>/dev/null) || job_id=""
             reasons=$(mother_attention_reasons_json "${job_id:-}")
-            job_json=$(printf '%s' "$job_json" | jq -c --argjson r "${reasons:-[]}" '. + {attention_reasons: $r}')
+            sfacts=$(mother_job_status_json "$(_job_path "${job_id:-}")" "$_lblock")
+            job_json=$(printf '%s' "$job_json" | jq -c --argjson r "${reasons:-[]}" --argjson f "${sfacts:-null}" \
+                '. + {attention_reasons: $r, status_line: ($f.text // null), status_facts: $f}')
             if [ "${kind:-}" = "pipeline" ]; then
                 cycles=$(_pipeline_cycles_json "$(_job_path "${job_id:-}")" 2>/dev/null) || cycles=""
                 if [ -n "${cycles:-}" ]; then
@@ -1130,7 +1141,7 @@ cmd_list() {
             echo "(no jobs)"
             return 0
         fi
-        printf "%-28s  %-16s  %-18s  %-12s  %-16s  %8s  %s\n" "ID" "STATE" "REPO" "ISOLATION" "ORIGIN" "COST" "TITLE"
+        printf "%-28s  %-16s  %-18s  %-12s  %-16s  %8s  %s  %s\n" "ID" "STATE" "REPO" "ISOLATION" "ORIGIN" "COST" "TITLE" "STATUS"
         # Field separator: ASCII US (0x1f), not TAB. TAB is an IFS *whitespace*
         # character, so `read` collapses runs of tabs into one delimiter and
         # empty fields vanish — any job with an empty .activity used to shift
@@ -1156,10 +1167,15 @@ cmd_list() {
                 (if (.state == "running" or .state == "awaiting") then ($pm[.id].label // "") else "" end),
                 (if (.state == "running" or .state == "awaiting") then ([($pm[.id].flags // [])[]?.reason] | join(",")) else "" end),
                 (if .state == "ready" then (.not_before // "") else "" end),
-                (if (.state == "ready" or .state == "queued") then ((.limiter.wait.code // "") | tostring) else "" end),
                 (if .state == "running" then ((.limiter_hold.code // "") | tostring) else "" end)
             ] | map((. // "") | tostring | gsub("[\n\r\t]"; " ")) | join($us)' | \
-            while IFS="$_us" read -r id st activity current_tier repo iso origin actual_cost live_cost max_cost title kind adherence plabel pflags notbefore lwait lhold; do
+            while IFS="$_us" read -r id st activity current_tier repo iso origin actual_cost live_cost max_cost title kind adherence plabel pflags notbefore lhold; do
+                # The one plain status line (lib/status_line.sh): derived from live facts, not
+                # only the last-written limiter.wait marker.
+                local sphase sreason stext status_display=""
+                IFS="$_us" read -r sphase sreason stext < <(mother_job_status_json "$(_job_path "$id")" "$_lblock" \
+                    | jq -r --arg us "$_us" '[.phase, .reason, .text] | map(. // "") | join($us)')
+                if [ "$sphase" != "done" ] || [[ "$stext" == *"supervisor pid"* ]]; then status_display="$stext"; fi
                 cost_display="-"
                 if [ -n "$max_cost" ]; then
                     if [ "$st" = "running" ] && [ -n "$live_cost" ]; then
@@ -1210,10 +1226,9 @@ cmd_list() {
                     tier_3) state_display="$state_display tier:3" ;;
                 esac
                 [ -n "${plabel:-}" ] && state_display="$state_display $plabel"
-                # Limiter wait reason (L2): why a ready/queued job has not started. A rate-limit
-                # backoff already shows [BACKOFF …] above, so it is not repeated.
-                if [ -n "${lwait:-}" ] && [ "$lwait" != "backoff" ]; then
-                    state_display="$state_display [WAIT $lwait]"
+                # A job whose (old) supervisor is gating it shows [gating] even while `ready`.
+                if [ "${sreason:-}" = "gates_running" ] && [[ "$state_display" != *"[gating]"* ]]; then
+                    state_display="$state_display [gating]"
                 fi
                 # Limiter boundary hold (L4): the job is held (or about to be) at its next boundary.
                 [ -z "${lhold:-}" ] || state_display="$state_display [HELD]"
@@ -1232,7 +1247,7 @@ cmd_list() {
                         state_display="$state_display $_fm"
                     done
                 fi
-                printf "%-28s  %-16s  %-18s  %-12s  %-16s  %8s  %s\n" "$id" "$state_display" "$repo" "$iso" "$origin" "$cost_display" "$title"
+                printf "%-28s  %-16s  %-18s  %-12s  %-16s  %8s  %s%s\n" "$id" "$state_display" "$repo" "$iso" "$origin" "$cost_display" "$title" "${status_display:+  $status_display}"
             done
         # Attention footer: reads the cached list only (never recomputes, never gh).
         local _att_n
@@ -1386,7 +1401,7 @@ _status_limiter_hold() {
 }
 
 _status_overview() {
-    local format="$1"
+    local format="$1" show_all="${2:-}"
     local items counts awaiting
     items=$(mother_attention_items)
     printf '%s' "$items" | jq -e 'type == "array"' >/dev/null 2>&1 || items='[]'
@@ -1445,7 +1460,7 @@ _status_overview() {
             + (if .question != "" then "  — " + .question else "" end)'
     fi
     echo ""
-    mother_attention_render_text "$items"
+    mother_attention_render_text "$items" "$show_all"
 }
 
 # jq filter: a non-pipeline job with a review wave (HC-14) gets the derived
@@ -1533,16 +1548,17 @@ _status_gate_excerpts() {
 }
 
 cmd_status() {
-    local id="" format="text"
+    local id="" format="text" show_all=""
     case "${1:-}" in ""|-*) ;; *) id="$1"; shift ;; esac
     if [ -z "$id" ]; then
         while [ $# -gt 0 ]; do
             case "$1" in
                 --format) format="$2"; shift 2 ;;
+                --all) show_all="--all"; shift ;;
                 *) _die "unknown flag for status: $1" ;;
             esac
         done
-        _status_overview "$format"
+        _status_overview "$format" "$show_all"
         return 0
     fi
     while [ $# -gt 0 ]; do
@@ -1559,7 +1575,11 @@ cmd_status() {
         # `cycles` for pipeline jobs.
         local job_file; job_file=$(_job_path "$id")
         local kind; kind=$(jq -r '.kind // ""' "$job_file" 2>/dev/null) || kind=""
-        local derived; derived=$(jq -nc --argjson r "$(mother_attention_reasons_json "$id")" '{attention_reasons: $r}')
+        local _lb="null" _sf
+        case "$(jq -r '.state // ""' "$job_file" 2>/dev/null)" in ready|queued) _lb=$(_limiter_block_json) ;; esac
+        _sf=$(mother_job_status_json "$job_file" "$_lb")
+        local derived; derived=$(jq -nc --argjson r "$(mother_attention_reasons_json "$id")" --argjson f "${_sf:-null}" \
+            '{attention_reasons: $r, status_line: ($f.text // null), status_facts: $f}')
         if [ "${kind:-}" = "pipeline" ]; then
             local cycles
             cycles=$(_pipeline_cycles_json "$job_file" 2>/dev/null) || cycles=""
@@ -1584,8 +1604,15 @@ cmd_status() {
             echo "⏳ [BACKOFF $_bo_label] Rate limited (backoff #$(jq -r '.backoff_count // 0' "$job_file")): Mother starts it again at the same tier when the wait ends."
             echo ""
         fi
-        local _lw; _lw=$(jq -r 'if (.state == "ready" or .state == "queued") and (.limiter.wait.reason // "") != "" then .limiter.wait.reason else empty end' "$job_file" 2>/dev/null) || _lw=""
-        [ -z "$_lw" ] || echo "Waiting: $_lw"
+        # The one plain status line, derived from live facts (lib/status_line.sh).
+        local _slb="null" _sjson _sreason
+        case "$(jq -r '.state // ""' "$job_file" 2>/dev/null)" in ready|queued) _slb=$(_limiter_block_json) ;; esac
+        _sjson=$(mother_job_status_json "$job_file" "$_slb")
+        echo "Status: $(printf '%s' "$_sjson" | jq -r '.text')"
+        _sreason=$(printf '%s' "$_sjson" | jq -r '.reason')
+        if [ "$_sreason" = "supervisor_wait" ]; then
+            echo "  The previous run of this job has not exited yet; Mother never starts a second run on the same worktree (event quota_release_waiting_on_supervisor)."
+        fi
         _status_worker_lines "$id" "$job_file"
         _status_worker_timeline "$id"
         _status_limiter_hold "$job_file"
@@ -5616,7 +5643,7 @@ Usage:
   mother upgrade [--timeout SECS] [--dry-run] [--resume] [--restart-with-running] [--undrain]
                                               (drain, wait idle, git pull --ff-only, rebuild broker, restart daemon, undrain)
   mother list [--state STATE] [--repo REPO] [--project NAME] [--label LABEL] [--format json|table]
-  mother status [ID] [--format json|text]     (no ID: queue overview, awaiting jobs, needs-attention list)
+  mother status [ID] [--format json|text]     (no ID: queue overview, awaiting jobs, needs-attention list; --all: every item, uncollapsed)
   mother logs ID [--follow]
   mother peek ID [--format json|text] [--tail N] [--watch]
   mother attach ID

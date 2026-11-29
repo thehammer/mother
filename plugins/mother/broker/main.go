@@ -102,6 +102,7 @@ func main() {
 		eventsDir: eventsDir,
 		extraEnv:  []string{"MOTHER_ROOT=" + cfg.root},
 		acksDir:   filepath.Join(cfg.root, "acks"),
+		status:    newStatusLineCache(filepath.Join(cfg.root, "runner", "status-lines.json")),
 	}
 	h := newHub(store, runner, cfg.pingSeconds, cfg.clientBuf)
 	h.registryPath = filepath.Join(cfg.root, "runner", "broker-clients.json")

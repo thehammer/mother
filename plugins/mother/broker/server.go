@@ -369,6 +369,9 @@ func (h *hub) overlayJobLocked(id string, raw json.RawMessage) json.RawMessage {
 	if b, err := json.Marshal(attentionReasons(raw, acksDir)); err == nil {
 		m["attention_reasons"] = b
 	}
+	if h.runner != nil {
+		h.runner.status.addStatus(m, id)
+	}
 	ds := h.jobState[id]
 	if ds != nil {
 		if ds.state != "" {
