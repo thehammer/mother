@@ -294,6 +294,55 @@ _argv_has_flag() {
     [ ! -f "$RUNNER_DIR/$id.cost-cap" ]
 }
 
+@test "a job paused at the cost cap says so in its status line, with the spend, the cap and the way out" {
+    local id="cap-status-held"
+    make_job "$id" "awaiting" \
+        '.paused_reason = "cost_cap" | .paused_at = "2026-11-28T21:47:49Z" | .max_cost_usd = 10 | .actual_cost_usd = 12.5'
+    run mother status "$id"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'Status: held: cost cap: $12.50 of $10; resume with --max-cost'* ]]
+    run mother list
+    [[ "$(grep "^$id " <<<"$output")" == *"held: cost cap:"* ]]
+    run mother status "$id" --format json
+    [ "$(jq -r '.job.status_facts.reason' <<<"$output")" = "cost_cap" ]
+}
+
+@test "resume --max-cost drops a stale limiter.wait marker, so the job is not described by the old wait" {
+    local id="cap-resume-stale-wait"
+    make_job "$id" "awaiting" \
+        '.paused_reason = "cost_cap" | .max_cost_usd = 0.001 | .actual_cost_usd = 0.002
+         | .limiter = {estimate: {usd_per_min: 0.5, source: "default"},
+                       wait: {code: "quota_over_cap", reason: "quota gate: 5h at 93% ≥ cap 90%", source: "dispatch", advisory: false, since: "2026-11-28T20:00:00Z"}}'
+
+    run mother resume "$id" --max-cost 25 "go"
+    [ "$status" -eq 0 ]
+
+    [ "$(jq -r '.state' "$JOBS_DIR/$id.json")" = "ready" ]
+    [ "$(jq -r '.limiter | has("wait")' "$JOBS_DIR/$id.json")" = "false" ]
+    # the rest of the limiter annotation is left alone
+    [ "$(jq -r '.limiter.estimate.source' "$JOBS_DIR/$id.json")" = "default" ]
+
+    run mother status "$id"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"quota gate"* ]]
+    [[ "$output" != *"cost cap"* ]]
+    [[ "$output" == *"Status: waiting: next to start"* ]]
+    run mother list
+    [[ "$(grep "^$id " <<<"$output")" != *"quota gate"* ]]
+    run mother status "$id" --format json
+    [ "$(jq -r '.job.status_facts.reason' <<<"$output")" = "next" ]
+}
+
+@test "resume --max-cost none on a job with no limiter annotation still resumes" {
+    local id="cap-resume-no-limiter"
+    make_job "$id" "awaiting" \
+        '.paused_reason = "cost_cap" | .max_cost_usd = 0.001 | .actual_cost_usd = 0.002'
+    run mother resume "$id" --max-cost none "go"
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '.state' "$JOBS_DIR/$id.json")" = "ready" ]
+    [ "$(jq -r '.limiter.wait // "none"' "$JOBS_DIR/$id.json")" = "none" ]
+}
+
 # ---------------------------------------------------------------------------
 # Token alert: fires exactly once across multiple ticks
 

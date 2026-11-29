@@ -82,7 +82,7 @@
 # --- ownership table: copies of broker/workerproto/ownership.go --------------------------------
 
 # WorkerKeys: job keys the worker side may set or delete.
-_CA_WORKER_KEYS='activity session_id worker_pid paused_reason paused_at question final_result_at started_at continuation_count resume_not_yet_acted_on gates review_wave limiter_hold live_cost_usd live_tokens current_run cost_cap_breached_at token_alert_at rwx_sandbox resume_session_id resume_kind limiter_resume_prompt attention decision attempt_run adherence_status adherence_attempts adherence_pending adherence_notes adherence_sha_runs adherence_reviewed_sha'
+_CA_WORKER_KEYS='activity session_id worker_pid paused_reason paused_at question final_result_at started_at continuation_count resume_not_yet_acted_on gates review_wave limiter_hold live_cost_usd live_tokens current_run cost_cap_breached_at token_alert_at rwx_sandbox resume_session_id resume_kind limiter_resume_prompt attention decision attempt_run gates_live adherence_status adherence_attempts adherence_pending adherence_notes adherence_sha_runs adherence_reviewed_sha'
 # CoordinatorDerivedKeys: completion evidence; refused from a worker.
 _CA_DERIVED_KEYS='pr_url actual_branch finished_at exit_code failure_reason'
 # SyncDownKeys: flow coordinator to worker; refused from a worker (pending_answer may be nulled).
@@ -90,7 +90,7 @@ _CA_SYNCDOWN_KEYS='cancel_requested pause_requested pending_answer max_cost_usd 
 # StateValues: what a worker may set `state` to ("succeeded" is the coordinator's).
 _CA_STATE_VALUES='running awaiting failed cancelled'
 # keyKinds: key:kind for every WorkerKey.
-_CA_KEY_KINDS='activity:token session_id:id worker_pid:uint paused_reason:token paused_at:ts question:text final_result_at:ts started_at:ts continuation_count:uint resume_not_yet_acted_on:bool gates:object review_wave:object limiter_hold:object live_cost_usd:num live_tokens:uint current_run:object cost_cap_breached_at:ts token_alert_at:ts rwx_sandbox:object resume_session_id:id resume_kind:token limiter_resume_prompt:text attention:array decision:object attempt_run:object adherence_status:token adherence_attempts:uint adherence_pending:bool adherence_notes:text adherence_sha_runs:uint adherence_reviewed_sha:id'
+_CA_KEY_KINDS='activity:token session_id:id worker_pid:uint paused_reason:token paused_at:ts question:text final_result_at:ts started_at:ts continuation_count:uint resume_not_yet_acted_on:bool gates:object review_wave:object limiter_hold:object live_cost_usd:num live_tokens:uint current_run:object cost_cap_breached_at:ts token_alert_at:ts rwx_sandbox:object resume_session_id:id resume_kind:token limiter_resume_prompt:text attention:array decision:object attempt_run:object gates_live:object adherence_status:token adherence_attempts:uint adherence_pending:bool adherence_notes:text adherence_sha_runs:uint adherence_reviewed_sha:id'
 # workerproto limits.
 _CA_MAX_TEXT=8192
 _CA_MAX_STRUCT=65536

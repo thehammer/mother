@@ -243,11 +243,21 @@ mother_gates_run() {
     local tmp_prefix="$out_dir/.wd.$$" checks_file="$out_dir/.checks.$$" check
     _gates_prepare_env "$work_dir" "$base_ref" "$crew_file"
     jq -c '.gates.checks[]' "$crew_file" >"$checks_file"
+    local total idx=0 cur_name
+    total=$(jq '(.gates.checks // []) | length' "$crew_file" 2>/dev/null) || total=0
     while IFS= read -r check; do
         [ -n "$check" ] || continue
+        idx=$((idx + 1))
+        # What is running now, for `mother status` (read-only consumers; the pre-checks need no entry).
+        cur_name=$(printf '%s' "$check" | jq -r '.name // ""' 2>/dev/null) || cur_name=""
+        jq -nc --arg n "$cur_name" --argjson i "$idx" --argjson t "${total:-0}" \
+            --arg ts "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '{name: $n, index: $i, total: $t, started_at: $ts}' \
+            >"$out_dir/current.json.tmp.$$" 2>/dev/null \
+            && mv "$out_dir/current.json.tmp.$$" "$out_dir/current.json" 2>/dev/null \
+            || rm -f "$out_dir/current.json.tmp.$$"
         _gates_run_check "$check" "$posture" "$work_dir" "$out_dir" "$tmp_prefix"
     done <"$checks_file"
-    rm -f "$checks_file" "$tmp_prefix".*
+    rm -f "$checks_file" "$tmp_prefix".* "$out_dir/current.json"
 
     if [ "$_GATES_SANDBOX_TOUCHED" -eq 1 ]; then
         mother_rwx_sandbox stop "$work_dir" >/dev/null 2>&1 || true

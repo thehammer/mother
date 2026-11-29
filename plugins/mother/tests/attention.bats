@@ -11,6 +11,12 @@
 #   mother list              footer `⚑ N item(s) need attention — run: mother status`
 #   statusline               6th cache field ATTENTION, rendered as ⚑N
 #   mother-runner --attention-tick   one throttled refresh of attention.json
+#   supervisor_outlived      a live supervisor that outlived its non-running job's state past
+#                            MOTHER_SUPERVISOR_OUTLIVE_WARN_S (default 600)
+#   mother status            default text view lists items newest first and collapses docker_unreachable
+#                            teardown stalls and pr_open_stale items into one counted line each;
+#                            `mother status --all` renders every item. JSON, attention.json and the
+#                            count are never collapsed.
 #
 # Hard rule: every read path here is local-only. `gh` must never be called —
 # the gh stub installed by setup() fails the test if anything invokes it.
@@ -41,6 +47,11 @@ GH
 }
 
 teardown() {
+    # Kill only the supervisor stand-ins this test started (by exact pid), never anything by pattern.
+    local p
+    if [ -n "${SUP_PIDS_FILE:-}" ] && [ -f "$SUP_PIDS_FILE" ]; then
+        while read -r p; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done < "$SUP_PIDS_FILE"
+    fi
     teardown_mother_env
 }
 
@@ -49,7 +60,7 @@ teardown() {
 # ---------------------------------------------------------------------------
 
 _source_attention_libs() {
-    printf "set -u; source '%s/state.sh'; source '%s/attention.sh';" "$_LIB_DIR" "$_LIB_DIR"
+    printf "set -u; source '%s/state.sh'; source '%s/status_line.sh'; source '%s/attention.sh';" "$_LIB_DIR" "$_LIB_DIR" "$_LIB_DIR"
 }
 
 # JSON array printed by mother_attention_items.
@@ -1012,4 +1023,265 @@ _status_count() {
     run mother ack j gates_incomplete
     [ "$status" -eq 0 ]
     _gh_not_called
+}
+
+# ---------------------------------------------------------------------------
+# supervisor_outlived
+# ---------------------------------------------------------------------------
+
+# A live supervisor stand-in (a process whose command line contains mother-run-job) registered in
+# runner/children for <job>. Sets SPID.
+_fake_supervisor() {
+    local jid="$1" real_ps i=0
+    SUP_PIDS_FILE="$MOTHER_ROOT/sup-pids"
+    mkdir -p "$MOTHER_ROOT/sup"
+    if [ ! -x "$MOTHER_ROOT/sup/mother-run-job" ]; then
+        printf '#!/usr/bin/env bash\nwhile :; do sleep 0.2; done\n' > "$MOTHER_ROOT/sup/mother-run-job"
+        chmod +x "$MOTHER_ROOT/sup/mother-run-job"
+    fi
+    "$MOTHER_ROOT/sup/mother-run-job" >/dev/null 2>&1 3>&- &
+    SPID=$!
+    echo "$SPID" >> "$SUP_PIDS_FILE"
+    real_ps=$(PATH=/bin:/usr/bin command -v ps)
+    while [[ "$("$real_ps" -o command= -p "$SPID" 2>/dev/null)" != *mother-run-job* ]] && [ "$i" -lt 50 ]; do
+        sleep 0.1; i=$((i + 1))
+    done
+    mkdir -p "$RUNNER_DIR/children"
+    jq -nc --argjson p "$SPID" --arg j "$jid" '{pid:$p, job_id:$j, started_at:"2026-09-01T00:00:00Z"}' \
+        > "$RUNNER_DIR/children/$SPID.json"
+}
+
+@test "supervisor_outlived: a ready job whose supervisor is still alive past the threshold is listed with pid, state and age" {
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=600
+    _fake_supervisor so-ready
+    make_job so-ready ready ".resumed_at = \"$(_iso_ago 1200)\""
+    [ "$(_kind_count supervisor_outlived so-ready)" = "1" ]
+    local item; item=$(_item supervisor_outlived so-ready)
+    [ "$(jq -r '.detail.supervisor_pid' <<<"$item")" = "$SPID" ]
+    [ "$(jq -r '.detail.job_state' <<<"$item")" = "ready" ]
+    jq -e '(.detail.outlived_s | type) == "number" and .detail.outlived_s >= 1199 and .detail.outlived_s < 1400' <<<"$item" >/dev/null
+    [ "$(jq -r '.hint' <<<"$item")" = "mother status so-ready" ]
+    [ "$(jq -r '.job_id' <<<"$item")" = "so-ready" ]
+    [ -n "$(jq -r '.reason' <<<"$item")" ]
+    [[ "$(jq -r '.since' <<<"$item")" == 20* ]]
+}
+
+@test "supervisor_outlived: below the threshold nothing is raised" {
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=600
+    _fake_supervisor so-young
+    make_job so-young ready ".resumed_at = \"$(_iso_ago 60)\""
+    [ "$(_kind_count supervisor_outlived so-young)" = "0" ]
+}
+
+@test "supervisor_outlived: MOTHER_SUPERVISOR_OUTLIVE_WARN_S moves the threshold" {
+    _fake_supervisor so-tuned
+    make_job so-tuned ready ".resumed_at = \"$(_iso_ago 1200)\""
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=1800
+    [ "$(_kind_count supervisor_outlived so-tuned)" = "0" ]
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=100
+    [ "$(_kind_count supervisor_outlived so-tuned)" = "1" ]
+}
+
+@test "supervisor_outlived: the default threshold is ten minutes" {
+    unset MOTHER_SUPERVISOR_OUTLIVE_WARN_S
+    _fake_supervisor so-dflt-a
+    _fake_supervisor so-dflt-b
+    make_job so-dflt-a ready ".resumed_at = \"$(_iso_ago 420)\""
+    make_job so-dflt-b ready ".resumed_at = \"$(_iso_ago 900)\""
+    [ "$(_kind_count supervisor_outlived so-dflt-a)" = "0" ]
+    [ "$(_kind_count supervisor_outlived so-dflt-b)" = "1" ]
+}
+
+@test "supervisor_outlived: a running job with a live supervisor is never raised, however old" {
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=1
+    _fake_supervisor so-running
+    make_job so-running running ".started_at = \"$(_iso_ago 7200)\" | .resumed_at = \"$(_iso_ago 7200)\""
+    [ "$(_kind_count supervisor_outlived so-running)" = "0" ]
+}
+
+@test "supervisor_outlived: a ready job with no live supervisor is not raised" {
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=1
+    make_job so-none ready ".resumed_at = \"$(_iso_ago 7200)\""
+    [ "$(_kind_count supervisor_outlived so-none)" = "0" ]
+}
+
+@test "supervisor_outlived: a children entry whose pid is gone is not a supervisor" {
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=1
+    _fake_supervisor so-dead
+    kill "$SPID"; wait "$SPID" 2>/dev/null || true
+    make_job so-dead ready ".resumed_at = \"$(_iso_ago 7200)\""
+    [ "$(_kind_count supervisor_outlived so-dead)" = "0" ]
+}
+
+@test "supervisor_outlived: awaiting and finished jobs are measured from their own state timestamp" {
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=600
+    _fake_supervisor so-await
+    make_job so-await awaiting ".paused_at = \"$(_iso_ago 1500)\" | .question = \"q?\""
+    _fake_supervisor so-done
+    make_job so-done succeeded ".finished_at = \"$(_iso_ago 1500)\""
+    [ "$(jq -r '.detail.job_state' <<<"$(_item supervisor_outlived so-await)")" = "awaiting" ]
+    [ "$(jq -r '.detail.job_state' <<<"$(_item supervisor_outlived so-done)")" = "succeeded" ]
+}
+
+@test "supervisor_outlived: shows in mother status (text and JSON) and counts toward the footer" {
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=600
+    _fake_supervisor so-cli
+    make_job so-cli ready ".resumed_at = \"$(_iso_ago 1200)\""
+    run mother status
+    [ "$status" -eq 0 ]
+    local section; section=$(_section "=== needs attention")
+    [[ "$section" == *"[supervisor_outlived] so-cli"* ]]
+    [[ "$section" == *"mother status so-cli"* ]]
+    run mother status --format json
+    [ "$(jq '[.needs_attention[] | select(.kind == "supervisor_outlived")] | length' <<<"$output")" = "1" ]
+    run mother list
+    [[ "$output" == *"⚑ 1 item(s) need attention"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# text rendering: newest first, collapsed noise, --all
+# ---------------------------------------------------------------------------
+
+# Render a hand-built items array through the library's text renderer.
+_render() {   # <items json> [--all]
+    local items="$1"; shift
+    bash -c "$(_source_attention_libs) mother_attention_render_text \"\$@\"" _ "$items" "$@"
+}
+
+_flag_item() {   # <job id> <since>
+    jq -nc --arg j "$1" --arg s "$2" '{kind: "job_flagged", job_id: $j, repo: "r", branch: "b", reason: ("flag " + $j), since: $s, detail: {}, hint: ("hint " + $j)}'
+}
+_docker_item() {   # <job id> [reason]
+    jq -nc --arg j "$1" --arg r "${2:-docker_unreachable}" '{kind: "teardown_stalled", job_id: $j, repo: "r", branch: "b", reason: $r, since: "2026-11-01T00:00:00Z", detail: {}, hint: "mother teardowns"}'
+}
+_stale_item() {   # <job id> <age days>
+    jq -nc --arg j "$1" --argjson a "$2" '{kind: "pr_open_stale", job_id: $j, repo: "r", branch: "b", reason: "pr_open", since: "2026-10-01T00:00:00Z", detail: {pr_url: ("https://github.com/x/y/pull/" + $j), age_days: $a}, hint: "PR open"}'
+}
+
+@test "attention text: items are listed newest first by since, whatever order the list is in" {
+    local items
+    items=$(jq -sc '.' <(_flag_item old 2026-11-01T00:00:00Z) <(_flag_item newest 2026-11-20T00:00:00Z) <(_flag_item mid 2026-11-10T00:00:00Z))
+    run _render "$items"
+    [ "$status" -eq 0 ]
+    local order; order=$(grep -o '\[job_flagged\] [a-z]*' <<<"$output" | awk '{print $2}' | paste -sd, -)
+    [ "$order" = "newest,mid,old" ]
+}
+
+@test "attention text: --all lists every item in list order, uncollapsed" {
+    local items
+    items=$(jq -sc '.' <(_flag_item old 2026-11-01T00:00:00Z) <(_docker_item dk-1) <(_stale_item st-1 9) <(_flag_item newest 2026-11-20T00:00:00Z))
+    run _render "$items" --all
+    [ "$status" -eq 0 ]
+    local order; order=$(grep -o '^  \[[a-z_]*\] [A-Za-z0-9-]*' <<<"$output" | awk '{print $2}' | paste -sd, -)
+    [ "$order" = "old,dk-1,st-1,newest" ]
+    [[ "$output" != *"waiting on Docker"* ]]
+    [[ "$output" != *"PRs open more than"* ]]
+}
+
+@test "attention text: docker_unreachable teardown stalls collapse into one counted line, with the true count in the heading" {
+    local items
+    items=$(jq -sc '.' <(_docker_item dk-1) <(_docker_item dk-2) <(_docker_item dk-3) <(_docker_item dk-4 docker_unreachable_timeout) <(_docker_item dk-5) <(_flag_item real 2026-11-20T00:00:00Z))
+    run _render "$items"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"=== needs attention (6) ==="* ]]
+    [ "$(grep -c 'waiting on Docker' <<<"$output")" = "1" ]
+    [[ "$output" == *"[teardown_stalled] 5 teardowns waiting on Docker"* ]]
+    [[ "$output" == *"mother teardowns"* ]]
+    [[ "$output" != *"dk-1"* && "$output" != *"dk-4"* ]]
+    [[ "$output" == *"[job_flagged] real"* ]]
+}
+
+@test "attention text: other teardown stalls are not collapsed" {
+    local items
+    items=$(jq -sc '.' <(_docker_item dk-1) <(_docker_item unsafe-1 unsafe_worktree) <(_docker_item probe-1 worktree_probe_failed))
+    run _render "$items"
+    [[ "$output" == *"[teardown_stalled] unsafe-1"* ]]
+    [[ "$output" == *"[teardown_stalled] probe-1"* ]]
+    [[ "$output" != *"dk-1 "* ]]
+}
+
+@test "attention text: pr_open_stale items collapse into one line with the count and the oldest age" {
+    local items
+    items=$(jq -sc '.' <(_stale_item st-1 8) <(_stale_item st-2 20) <(_stale_item st-3 12) <(_flag_item real 2026-11-20T00:00:00Z))
+    run _render "$items"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"=== needs attention (4) ==="* ]]
+    [ "$(grep -c 'PRs open more than' <<<"$output")" = "1" ]
+    [[ "$output" == *"[pr_open_stale] 3 PRs open more than 7 days (oldest 20 d)"* ]]
+    [[ "$output" == *"mother status --all"* ]]
+    [[ "$output" != *"st-1"* && "$output" != *"st-2"* && "$output" != *"st-3"* ]]
+}
+
+@test "attention text: the pr_open_stale line follows MOTHER_TEARDOWN_PR_OPEN_ATTENTION_DAYS" {
+    export MOTHER_TEARDOWN_PR_OPEN_ATTENTION_DAYS=3
+    run _render "$(jq -sc '.' <(_stale_item st-1 5) <(_stale_item st-2 4))"
+    [[ "$output" == *"2 PRs open more than 3 days (oldest 5 d)"* ]]
+}
+
+@test "attention text: acked items still do not count in the heading, and no collapse line appears when there is nothing to collapse" {
+    run _render "$(jq -sc '.' <(_flag_item a 2026-11-01T00:00:00Z))"
+    [[ "$output" == *"=== needs attention (1) ==="* ]]
+    [[ "$output" != *"waiting on Docker"* && "$output" != *"PRs open more than"* ]]
+    run _render '[]'
+    [[ "$output" == *"(nothing needs attention)"* ]]
+}
+
+@test "mother status collapses 5 docker-stalled teardowns to one line; --all lists all five; JSON and attention.json keep all five" {
+    local i
+    for i in 1 2 3 4 5; do
+        _pending "dkr-$i" '.last_reason = "docker_unreachable" | .stall_deferrals = 31'
+    done
+    make_job "real-1" "failed" '.needs_attention = {reason: "manual_review", note: "look", since: "2026-11-20T00:00:00Z"}'
+
+    run mother status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"=== needs attention (6) ==="* ]]
+    local section; section=$(_section "=== needs attention")
+    [[ "$section" == *"5 teardowns waiting on Docker"* ]]
+    [[ "$section" == *"real-1"* ]]
+    [ "$(grep -c 'dkr-' <<<"$section")" = "0" ]
+    [ "$(grep -c '^  \[teardown_stalled\]' <<<"$section")" = "1" ]
+
+    run mother status --all
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"=== needs attention (6) ==="* ]]
+    section=$(_section "=== needs attention")
+    [ "$(grep -c '^  \[teardown_stalled\] dkr-' <<<"$section")" = "5" ]
+    [[ "$section" != *"waiting on Docker"* ]]
+
+    run mother status --format json
+    [ "$status" -eq 0 ]
+    [ "$(jq '.needs_attention | length' <<<"$output")" = "6" ]
+    [ "$(jq '[.needs_attention[] | select(.kind == "teardown_stalled")] | length' <<<"$output")" = "5" ]
+    [ "$(jq 'length' "$MOTHER_ROOT/attention.json")" = "6" ]
+    [ "$(jq '[.[] | select(.kind == "teardown_stalled")] | length' "$MOTHER_ROOT/attention.json")" = "5" ]
+    run mother list
+    [[ "$output" == *"⚑ 6 item(s) need attention"* ]]
+}
+
+@test "mother status collapses stale PR waits to one line naming the oldest; --all lists each" {
+    local d
+    for d in 8 20 12; do
+        _pending "stale-$d" \
+            ".last_reason = \"pr_open\" | .open_pr = {url: \"https://github.com/x/y/pull/$d\", created_at: \"$(_iso_ago $(( $(_days "$d") + 3600 )))\", first_seen_open_at: null}"
+    done
+    run mother status
+    local section; section=$(_section "=== needs attention")
+    [[ "$output" == *"=== needs attention (3) ==="* ]]
+    [[ "$section" == *"3 PRs open more than 7 days (oldest 20 d)"* ]]
+    [ "$(grep -c 'stale-' <<<"$section")" = "0" ]
+    run mother status --all
+    section=$(_section "=== needs attention")
+    [ "$(grep -c '^  \[pr_open_stale\] stale-' <<<"$section")" = "3" ]
+    run mother status --format json
+    [ "$(jq '[.needs_attention[] | select(.kind == "pr_open_stale")] | length' <<<"$output")" = "3" ]
+}
+
+@test "mother status default view lists real items newest first" {
+    make_job "nf-old" "failed" '.needs_attention = {reason: "r", note: "n", since: "2026-11-01T00:00:00Z"}'
+    make_job "nf-new" "failed" '.needs_attention = {reason: "r", note: "n", since: "2026-11-25T00:00:00Z"}'
+    make_job "nf-mid" "failed" '.needs_attention = {reason: "r", note: "n", since: "2026-11-10T00:00:00Z"}'
+    run mother status
+    local order; order=$(_section "=== needs attention" | grep -o '^  \[job_flagged\] nf-[a-z]*' | awk '{print $2}' | paste -sd, -)
+    [ "$order" = "nf-new,nf-mid,nf-old" ]
 }

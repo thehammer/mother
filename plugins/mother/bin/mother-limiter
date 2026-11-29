@@ -474,6 +474,44 @@ def _fmt_wait(left):
     return "%ds" % left if left < 60 else "%dm" % ((left + 59) // 60)
 
 
+def _drain_reason(root):
+    """The drain flag's reason text when `runner/drain.json` exists, else None (present but unreadable: '')."""
+    path = os.path.join(root, "runner", "drain.json")
+    if not os.path.exists(path):
+        return None
+    d = read_json(path)
+    return str((d or {}).get("reason") or "") if isinstance(d, dict) else ""
+
+
+def _supervisor_for_job(root, job_id):
+    """Pid of a live supervisor entry (runner/children/<pid>.json naming the job, pid alive) or None; an
+    offered/active worker-mode lease counts as held with pid 0. Read-only, no `ps` (the runner's own
+    reused-pid heuristic stays in dispatch)."""
+    cdir = os.path.join(root, "runner", "children")
+    try:
+        names = sorted(os.listdir(cdir))
+    except OSError:
+        names = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        d = read_json(os.path.join(cdir, name))
+        if not isinstance(d, dict) or d.get("job_id") != job_id:
+            continue
+        try:
+            pid = int(name[:-5])
+            os.kill(pid, 0)
+        except PermissionError:
+            return pid
+        except (ValueError, OSError):
+            continue
+        return pid
+    lease = read_json(os.path.join(root, "runner", "leases", "%s.json" % job_id))
+    if isinstance(lease, dict) and lease.get("state") in ("offered", "active"):
+        return 0
+    return None
+
+
 def actual_wait(job, now, dl, feed, cfg, n_running, root, enforce=False):
     """(code, reason): what actually holds a ready/queued job today, in dispatch's own order (MC-39).
     Under enforce the fixed rate-limit pause is gone (the limiter's backoff replaces it) and a slot or
@@ -485,6 +523,9 @@ def actual_wait(job, now, dl, feed, cfg, n_running, root, enforce=False):
     nb = job.get("not_before")
     if is_num(nb) and nb > now:
         return "backoff", "rate-limit backoff, starts in %s" % _fmt_wait(nb - now)
+    drain = _drain_reason(root)
+    if drain is not None:
+        return "drained", "dispatch drained: %s" % (drain or "maintenance")
     if dl.get("ratelimit_paused") and not enforce:
         return "ratelimit_paused", "rate-limit pause: nothing new starts"
     if dl.get("quota_over_cap") and job.get("force_start") is not True:
@@ -493,6 +534,9 @@ def actual_wait(job, now, dl, feed, cfg, n_running, root, enforce=False):
             if used >= cap:
                 return "quota_over_cap", "quota gate: %s at %s%% \u2265 cap %s%%" % (label, _fmt_pct(used), _fmt_pct(cap))
         return "quota_over_cap", "quota gate: over cap"
+    sv = _supervisor_for_job(root, str(job.get("id") or ""))
+    if sv is not None:
+        return "supervisor_wait", ("previous run still winding down (supervisor pid %d)" % sv) if sv else "previous run still winding down (worker lease active)"
     if dl.get("low_disk"):
         return "low_disk", "low disk: dispatch paused"
     if n_running >= cfg["ceiling"]:

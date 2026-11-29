@@ -1215,7 +1215,8 @@ _lock_gone() { [ ! -e "$JOBS_DIR/$1.json.lockdir" ]; }
     [ "$status" -eq 0 ]
     [ "$(_jf w-1 .state)" = "ready" ]
     [ "$(_jf w-1 .pending_answer)" = "go left" ]
-    [ "$(_jf w-1 '.limiter.wait.code')" = "next" ]
+    # The apply's write landed first (the resume waited for the lock), then the resume dropped the stale marker.
+    [ "$(_jf w-1 '.limiter.wait // "none"')" = "none" ]
     _lock_gone w-1
 }
 
@@ -1240,7 +1241,8 @@ _lock_gone() { [ ! -e "$JOBS_DIR/$1.json.lockdir" ]; }
     [ "$(_jf m-1 .state)" = "ready" ]
     [ "$(_jf m-1 .max_cost_usd)" = "5" ]
     [ "$(_jf m-1 .pending_answer)" = "carry on" ]
-    [ "$(_jf m-1 '.limiter.wait.code')" = "next" ]
+    # The apply's write landed first (the resume waited for the lock), then the resume dropped the stale marker.
+    [ "$(_jf m-1 '.limiter.wait // "none"')" = "none" ]
     _lock_gone m-1
 }
 

@@ -7,8 +7,10 @@
 #   Block      `mother limiter --json` = tests/fixtures/limiter_block.json's `limiter_block` shape.
 #   Wait       every ready/queued job carries limiter.wait {code, reason, source, advisory, would, since};
 #              code is what ACTUALLY holds it, checked in order dep_wait, backoff (not_before),
-#              ratelimit_paused, quota_over_cap, low_disk, concurrency_full, next. It is rewritten only
-#              when the code changes.
+#              drained (runner/drain.json), ratelimit_paused, quota_over_cap, supervisor_wait (the job's
+#              previous supervisor or worker lease is still alive), low_disk, concurrency_full, next.
+#              It is rewritten only when the code changes. `mother list` / `mother status <id>` print the
+#              derived status line (lib/status_line.sh), not a [WAIT <code>] marker.
 #   Fail safe  a stale state.json or a limiter-fault.json is said plainly, in text and in the block.
 #   Report     would-vs-actual divergences, distress per 10 job-hours, exhaustion while admitting,
 #              calibration and PASS/FAIL verdicts against the MC-41 targets.
@@ -30,6 +32,11 @@ setup() {
 }
 
 teardown() {
+    # Kill only the stand-in processes this test started, by exact pid.
+    local p
+    if [ -n "${SLEEPPIDS:-}" ] && [ -f "$SLEEPPIDS" ]; then
+        while read -r p; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done < "$SLEEPPIDS"
+    fi
     teardown_mother_env
 }
 
@@ -285,7 +292,7 @@ _wait() { jq -r ".limiter.wait.$2" "$JOBS_DIR/$1.json"; }
     [ "$(jq -r '.limiter.wait // "none"' "$JOBS_DIR/aw-1.json")" = "none" ]
 }
 
-@test "L2-3: mother list shows [WAIT <code>] and mother status <id> shows the Waiting: line" {
+@test "L2-3: mother list and mother status <id> show the derived status line, not a [WAIT <code>] marker" {
     _bishop 93 10
     _dispatch_last 0 1 0
     make_job l-1 ready
@@ -293,10 +300,12 @@ _wait() { jq -r ".limiter.wait.$2" "$JOBS_DIR/$1.json"; }
     _runner_tick
     run mother list
     [ "$status" -eq 0 ]
-    [[ "$(grep '^l-1 ' <<<"$output")" == *"[WAIT quota_over_cap]"* ]]
-    [[ "$(grep '^l-2 ' <<<"$output")" == *"[WAIT dep_wait]"* ]]
+    [[ "$output" != *"[WAIT"* ]]
+    [[ "$(grep '^l-1 ' <<<"$output")" == *"held: quota gate: 5h at 93% ≥ cap 90%"* ]]
+    [[ "$(grep '^l-2 ' <<<"$output")" == *"held: dependency x: dependency x is open"* ]]
     run mother status l-1
-    [[ "$output" == *"Waiting: quota gate: 5h at 93% ≥ cap 90%"* ]]
+    [[ "$output" == *"Status: held: quota gate: 5h at 93% ≥ cap 90%"* ]]
+    [[ "$output" != *"Waiting:"* ]]
 }
 
 @test "L2-3: a running job shows no wait marker even with a stale annotation" {
@@ -551,4 +560,219 @@ _seed_decisions() {
     [[ "$doc" != *"nothing here changes dispatch;"* ]]
     [[ "$doc" == *"change nothing in dispatch"* ]]
     [[ "$doc" == *"mode: observe | enforce | off"* ]]
+}
+
+# ===========================================================================
+# supervisor_wait and drained (the 2026-11-28 incident: "next to start" for a job whose old
+# supervisor was still running, and for every job while dispatch was drained)
+# ===========================================================================
+
+# A background process standing in for a live supervisor, registered in runner/children for <job>. Sets SPID.
+_sup() {
+    local jid="$1"
+    SLEEPPIDS="${SLEEPPIDS:-$MOTHER_ROOT/sleeppids}"
+    sleep 600 >/dev/null 2>&1 3>&- &
+    SPID=$!
+    echo "$SPID" >> "$SLEEPPIDS"
+    mkdir -p "$RUNNER_DIR/children"
+    jq -nc --argjson p "$SPID" --arg j "$jid" '{pid:$p, job_id:$j, started_at:"2026-11-28T21:00:00Z"}' > "$RUNNER_DIR/children/$SPID.json"
+}
+_lease() {   # <job> <state>
+    mkdir -p "$RUNNER_DIR/leases"
+    jq -nc --arg j "$1" --arg s "$2" '{job: $j, state: $s}' > "$RUNNER_DIR/leases/$1.json"
+}
+_drain() {   # [reason]
+    if [ $# -gt 0 ]; then
+        jq -nc --arg r "$1" '{since: "2026-11-28T20:00:00Z", by: "t@h", reason: $r}' > "$RUNNER_DIR/drain.json"
+    else
+        jq -nc '{since: "2026-11-28T20:00:00Z", by: "t@h"}' > "$RUNNER_DIR/drain.json"
+    fi
+}
+
+@test "supervisor_wait: a ready job whose previous supervisor is still alive says so, with the pid" {
+    _bishop 10 10
+    _sup sv-1
+    make_job sv-1 ready
+    _runner_tick
+    [ "$(_wait sv-1 code)" = "supervisor_wait" ]
+    [ "$(_wait sv-1 reason)" = "previous run still winding down (supervisor pid $SPID)" ]
+    [ "$(_wait sv-1 source)" = "dispatch" ]
+    [ "$(_wait sv-1 advisory)" = "false" ]
+}
+
+@test "supervisor_wait: an offered or active worker lease holds the job too; a released one does not" {
+    _bishop 10 10
+    make_job ls-1 ready
+    make_job ls-2 ready
+    make_job ls-3 ready
+    _lease ls-1 active
+    _lease ls-2 offered
+    _lease ls-3 released
+    _runner_tick
+    [ "$(_wait ls-1 code)" = "supervisor_wait" ]
+    [ "$(_wait ls-2 code)" = "supervisor_wait" ]
+    [[ "$(_wait ls-1 reason)" == "previous run still winding down"* ]]
+    [ "$(_wait ls-3 code)" = "next" ]
+}
+
+@test "supervisor_wait: a supervisor entry whose pid is dead, or that belongs to another job, does not hold the job" {
+    _bishop 10 10
+    sleep 600 >/dev/null 2>&1 3>&- &
+    local dead=$!
+    kill "$dead"; wait "$dead" 2>/dev/null || true
+    mkdir -p "$RUNNER_DIR/children"
+    jq -nc --argjson p "$dead" '{pid:$p, job_id:"sv-dead", started_at:"2026-11-28T21:00:00Z"}' > "$RUNNER_DIR/children/$dead.json"
+    make_job sv-dead ready
+    _sup sv-someone-else
+    make_job sv-free ready
+    _runner_tick
+    [ "$(_wait sv-dead code)" = "next" ]
+    [ "$(_wait sv-free code)" = "next" ]
+}
+
+@test "supervisor_wait: a queued job with a dependency wait is dep_wait, never supervisor_wait" {
+    _bishop 10 10
+    _sup sv-q
+    make_job sv-q queued '.dep_wait = {dep_id: "d", status: "wait", reason: "dependency d is open"}'
+    _runner_tick
+    [ "$(_wait sv-q code)" = "dep_wait" ]
+}
+
+@test "drained: while runner/drain.json exists a ready job is held as drained, with the reason" {
+    _bishop 10 10
+    _drain "upgrade to v9"
+    make_job dr-1 ready
+    _runner_tick
+    [ "$(_wait dr-1 code)" = "drained" ]
+    [ "$(_wait dr-1 reason)" = "dispatch drained: upgrade to v9" ]
+    [ "$(_wait dr-1 advisory)" = "false" ]
+}
+
+@test "drained: a drain with no reason says maintenance, and undrain returns the job to next" {
+    _bishop 10 10
+    _drain
+    make_job dr-2 ready
+    _runner_tick
+    [ "$(_wait dr-2 reason)" = "dispatch drained: maintenance" ]
+    rm -f "$RUNNER_DIR/drain.json"
+    _runner_tick
+    [ "$(_wait dr-2 code)" = "next" ]
+}
+
+@test "order: drained beats ratelimit_paused, quota_over_cap and supervisor_wait" {
+    _bishop 95 10
+    _dispatch_last 1 1 1 0
+    _drain "upgrade"
+    _sup or-1
+    make_job or-1 ready
+    _runner_tick
+    [ "$(_wait or-1 code)" = "drained" ]
+    rm -f "$RUNNER_DIR/drain.json"
+    _runner_tick
+    [ "$(_wait or-1 code)" = "ratelimit_paused" ]
+}
+
+@test "order: supervisor_wait beats low_disk and concurrency_full, and follows quota_over_cap" {
+    _bishop 10 10
+    export MOTHER_CONCURRENCY=1
+    make_job or-run running
+    _dispatch_last 0 0 1 1
+    _sup or-2
+    make_job or-2 ready
+    make_job or-3 ready   # no supervisor: concurrency is full, low disk
+    _runner_tick
+    [ "$(_wait or-2 code)" = "supervisor_wait" ]
+    [ "$(_wait or-3 code)" = "low_disk" ]
+    _bishop 93 10
+    _dispatch_last 0 1 1 1
+    _runner_tick
+    [ "$(_wait or-2 code)" = "quota_over_cap" ]
+}
+
+@test "order: supervisor_wait beats concurrency_full" {
+    _bishop 10 10
+    export MOTHER_CONCURRENCY=1
+    make_job cf-run running
+    _sup or-4
+    make_job or-4 ready
+    make_job or-5 ready
+    _runner_tick
+    [ "$(_wait or-4 code)" = "supervisor_wait" ]
+    [ "$(_wait or-5 code)" = "concurrency_full" ]
+}
+
+@test "order: backoff beats drained, and dep_wait beats everything" {
+    _bishop 10 10
+    _drain "upgrade"
+    _dispatch_last 1 1 1 0
+    make_job bd-1 ready ".not_before = $(( $(_now) + 300 ))"
+    _sup bd-1
+    make_job bd-2 queued '.dep_wait = {dep_id: "d", status: "wait", reason: "dependency d is open"}'
+    _sup bd-2
+    _runner_tick
+    [ "$(_wait bd-1 code)" = "backoff" ]
+    [ "$(_wait bd-2 code)" = "dep_wait" ]
+}
+
+@test "since stays truthful: when the code changes next -> supervisor_wait -> next, since moves each time" {
+    _bishop 10 10
+    make_job st-1 ready
+    _runner_tick
+    [ "$(_wait st-1 code)" = "next" ]
+    local s1; s1=$(_wait st-1 since)
+    sleep 1.1
+    _sup st-1
+    local pid="$SPID"
+    _runner_tick
+    [ "$(_wait st-1 code)" = "supervisor_wait" ]
+    local s2; s2=$(_wait st-1 since)
+    [ "$s2" != "$s1" ]
+    # same code on the next tick: nothing is rewritten
+    sleep 1.1
+    _runner_tick
+    [ "$(_wait st-1 since)" = "$s2" ]
+    # the supervisor exits
+    kill "$pid"; wait "$pid" 2>/dev/null || true
+    rm -f "$RUNNER_DIR/children/$pid.json"
+    sleep 1.1
+    _runner_tick
+    [ "$(_wait st-1 code)" = "next" ]
+    [ "$(_wait st-1 since)" != "$s2" ]
+}
+
+# ---- dispatch-last.json carries supervisor_wait ----
+
+_fake_run_job_bin() {
+    _FAKE_BIN="$MOTHER_ROOT/fake-bin"; mkdir -p "$_FAKE_BIN"
+    printf '#!/usr/bin/env bash\necho "$*" >> "%s/run-job-calls"\nexit 0\n' "$MOTHER_ROOT" > "$_FAKE_BIN/mother-run-job"
+    chmod +x "$_FAKE_BIN/mother-run-job"
+}
+_dispatch_tick() { MOTHER_BIN_DIR="$_FAKE_BIN" mother-runner --dispatch-tick 3>&- >/dev/null 2>&1 || true; }
+
+@test "dispatch-last.json lists, under supervisor_wait, the jobs a dispatch pass skipped for a live supervisor" {
+    _bishop 10 10
+    _fake_run_job_bin
+    export MOTHER_CONCURRENCY=3
+    local repo="$MOTHER_ROOT/some-repo"; mkdir -p "$repo"
+    make_job dl-held ready ".repo_path = \"$repo\" | .created_at = \"2026-11-01T00:00:00Z\""
+    make_job dl-free ready ".repo_path = \"$repo\" | .created_at = \"2026-11-02T00:00:00Z\""
+    _sup dl-held
+    _dispatch_tick
+    local f="$RUNNER_DIR/dispatch-last.json"
+    [ -f "$f" ]
+    [ "$(jq -c '.supervisor_wait' "$f")" = '["dl-held"]' ]
+    jq -e '.skipped | index("dl-held") != null' "$f" >/dev/null
+    jq -e '.spawned | index("dl-free") != null' "$f" >/dev/null
+    jq -e '.supervisor_wait | index("dl-free") == null' "$f" >/dev/null
+    [ "$(jq -r '.state' "$JOBS_DIR/dl-held.json")" = "ready" ]
+}
+
+@test "dispatch-last.json has an empty supervisor_wait when no job was skipped for a supervisor" {
+    _bishop 10 10
+    _fake_run_job_bin
+    export MOTHER_CONCURRENCY=3
+    local repo="$MOTHER_ROOT/some-repo"; mkdir -p "$repo"
+    make_job dl-plain ready ".repo_path = \"$repo\""
+    _dispatch_tick
+    [ "$(jq -c '.supervisor_wait' "$RUNNER_DIR/dispatch-last.json")" = '[]' ]
 }

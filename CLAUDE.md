@@ -145,6 +145,16 @@ for display and routing.
 Terminal states are exactly `succeeded`, `failed`, `cancelled`. Only terminal
 jobs can be archived.
 
+**A resume while the old supervisor winds down.** A paused run's `mother-run-job` can still be in its post-run
+checks (gates, review wave) when `mother resume` (or an auto-resume) moves the job to `ready`. The supervisor records
+`.resume_count` at start (`run_resume_count_at_start`); `_run_superseded_by_resume` is true when it has changed and the
+job is `ready`/`queued`. A superseded supervisor does not gate, review or transition: it records its usage row as
+`paused`, emits `supervisor_yielded {reason: "resumed", resume_count_at_start, resume_count_now, supervisor_pid}`, and
+exits, leaving `pending_answer` for the resumed run (which dispatch spawns once the old supervisor is gone: the
+existing `_spawn_job` guard, shown as `supervisor_wait`). `mother resume` prints a `note:` when it sees a live
+supervisor. `mother resume --skip-gates` (owner-only, refused for `crew.gates.mode: enforce` and with `--option`) sets
+`.skip_gates_once`; the next run that would gate emits `gates_skipped {reason: "operator"}` and clears it.
+
 ### Tier ladder
 
 Escalation bumps the job up this ladder (cap: 2 escalations):
@@ -175,6 +185,8 @@ Escalation bumps the job up this ladder (cap: 2 escalations):
 | `crew` | object | Resolved `.mother/crew.yml` snapshot taken at `mother add` (see "Quality gates"). Absent when the repo has no crew.yml: such a job, and any job enqueued before the snapshot existed, never runs gates. |
 | `gates` | object | Gate outcome written by `mother-run-job`'s `_gates_run_attempt`: `{mode, effective_mode, posture, status, attempt, max_attempts, head_sha, started_at, finished_at, results[{name, result, blocking, duration_s, exit_code, unavailable_reason, skip_reason}], not_run[]}`, plus in enforce mode `budget_reset_by` (`resume`/`escalate`) and, after `override_open`, `status: "overridden"` and `override {at, source, red[]}`. Ids, enums, counts and durations only (no output text); `effective_mode` is `enforce` only for non-pipeline jobs in an enforce repo. |
 | `attention` | array | Typed attention `[{reason, since}]` (`lib/state.sh` `mother_job_attention_add/drop`). HC-08 adds `gates_incomplete` and `decision_awaiting`; resolving a decision option drops `decision_awaiting`. |
+| `gates_live` | object\|null | `{attempt, max_attempts, started_at, head_sha}` while the gates run (set with `activity: gating`, `null` when they finish); the status line's "which gate" comes from it plus `crew/<id>/gates/<attempt>/current.json` (`{name, index, total, started_at}`, written by `mother_gates_run` before each check). |
+| `skip_gates_once` | object\|null | `{by, at}` set by `mother resume --skip-gates`; consumed (and `gates_skipped` emitted) by the next run that would gate. |
 | `resume_session_id` | string | Set by the `gate_hold` `resume_with_guidance` hook. The next run resumes that session (`--resume`) with `pending_answer` as its prompt (fresh fallback if it can't), then clears it. |
 | `review_wave` | object | HC-14, written by `mother-run-job`'s `_run_review_wave`: `{mode, cycle, cycle_cap, status: running\|shipped\|held\|observed\|overridden\|stopped, decision, budget_usd, spent_usd, over_budget, head_sha, posture, pending_reviewers[], lenses[{reviewer, lens, state: pending\|running\|done\|skipped\|error, skip_reason, findings{blocking, advisory}, cost_usd, examined_files, budget_usd, refuted}], adherence{state, verdict, cost_usd}, coverage_gaps, claims{verified, refuted, unverified}, cycles[{cycle, reviewers, pending_reviewers, decision}]}`. States, counts and costs only: finding text, claim quotes and adherence notes stay in `$MOTHER_ROOT/crew/<id>/wave/c<N>/` and `crew/<id>/adherence/c<N>.json`. `spent_usd` (lens spend), `cycle` numbering and `cycles` carry over across runs; the cycle cap is per run. |
 | `last_answer` | object | `{source, session, agent, option, at}` of the most recent `mother resume` / broker `answer`. `source` is `nostromo_app`, `cli` or `broker_client`; `option` is null for a plain-text answer to a decision-less job. |
@@ -219,6 +231,8 @@ All background behaviours can be disabled without redeploying:
 - `MOTHER_TEARDOWN_PROBE_FAILED_MAX_DEFERRALS=N` — stalled passes before a `worktree_probe_failed` teardown is flagged (default: 2, about two hourly sweeps). Other stall reasons use `MOTHER_TEARDOWN_MAX_DEFERRALS`.
 - `MOTHER_TEARDOWN_PR_OPEN_ATTENTION_DAYS=N` — days a teardown may wait on an open PR before it is listed under needs-attention (default: 7).
 - `MOTHER_ATTENTION_INTERVAL=N` — seconds between daemon refreshes of `$MOTHER_ROOT/attention.json`, the file the statusline and `mother list` footer read (default: 60).
+- `MOTHER_STATUS_LINES_INTERVAL=N` — seconds between daemon refreshes of `$RUNNER_DIR/status-lines.json` (default: 15), the per-job status objects the broker overlays onto its records.
+- `MOTHER_SUPERVISOR_OUTLIVE_WARN_S=N` — seconds a live supervisor may outlive its job's non-`running` state before the status line carries `⚠ supervisor has outlived…` and the `supervisor_outlived` needs-attention item appears (default: 600).
 - `MOTHER_DEP_PR_POLL_INTERVAL=N` — seconds between re-checks of a `--depends-on` dependency's PR merge state (default: 120). `merged`/`closed` results are cached permanently; `open`/`unknown` are re-queried after this interval.
 - `MOTHER_NOTIFY_ENABLED=0` — disable the `awaiting` push notifications (default: `1`).
 - `MOTHER_NOTIFY_TRANSPORT=auto|terminal-notifier|osascript|command|none` — how pushes are delivered (default: `auto`).
@@ -469,7 +483,9 @@ reason, since, detail, hint}` from local state only (`$JOBS_DIR`,
 `$TEARDOWN_DIR`, local `git`) — it **never calls `gh`**, because it runs on the
 status/statusline hot path. Anything needing GitHub data is computed by the
 hourly teardown sweep or the dependency poller and stored where it can read it.
-Kinds: `teardown_stalled`, `pr_open_stale`, `dependency_blocked`,
+Kinds: `teardown_stalled`, `pr_open_stale`, `dependency_blocked`, `supervisor_outlived` (a live supervisor for a job
+that is not `running`, past `MOTHER_SUPERVISOR_OUTLIVE_WARN_S`; local only; detail `{supervisor_pid, job_state,
+outlived_s}`),
 `teardown_residue` (a worktree directory teardown could not fully remove; record in `$RESIDUE_DIR`), `low_disk` (dispatch paused, see `MOTHER_MIN_FREE_GB`), `auto_stash_unrestored` (a `mother:auto-stash:<id>` git stash whose job is no
 longer running/ready/awaiting — display only, nothing is ever popped),
 `job_flagged` (a job carrying the `needs_attention` field), `adherence_loop`
@@ -481,7 +497,28 @@ with no id (queue overview, awaiting jobs, needs-attention section;
 `⚑ N item(s) need attention` footer on `mother list`, and the statusline's 6th
 cache field `ATTENTION` (rendered `⚑N`). The daemon refreshes the file every
 `MOTHER_ATTENTION_INTERVAL` seconds. External consumers of the statusline cache
-must read 6 colon-separated fields.
+must read 6 colon-separated fields. **Text rendering is shorter than the data:** `mother status` (no id) lists
+non-collapsed items newest first (by `since`) and folds `teardown_stalled` items whose reason starts with
+`docker_unreachable` and `pr_open_stale` items into one counted line each (so 414 stale items cannot bury the real ones);
+the heading keeps the true count and `mother status --all` renders every item. `--format json`, `attention.json` and
+`⚑N` are unchanged.
+
+**Status line (`lib/status_line.sh`).** One plain line per job, everywhere: `held: <reason> since <time>`,
+`running: <what>, <duration>` or `waiting: next to start`. `mother_job_status_json <job_file> [<limiter_block>]` derives
+`{phase: running|held|waiting|done, reason, text, since, supervisor_pid, gate, outlived_s}` from LIVE facts (a live
+supervisor via `mother_supervisor_pid_for_job`/`mother_job_is_leased`, the gate in progress via `.gates_live` and
+`crew/<id>/gates/<attempt>/current.json`, `drain.json`, `not_before`), and only then from the last-written `limiter.wait`
+marker, which can be stale. `reason` is a closed enum: `gates_running gate_fix review_wave worker limiter cost_cap
+quota_gate gate_hold review_hold operator_hold adherence_blocked question supervisor_wait dependency_wait backoff
+drained ratelimit_paused low_disk next done`. A pure read (no `gh`, no writes). Surfaces: `mother list` (trailing
+`STATUS` column; `[gating]` in the state bracket when the reason is `gates_running`), `mother status <id>` (`Status:` line,
+plus an explanation for `supervisor_wait`), and the derived keys `status_line` / `status_facts` on every job in
+`mother list --format json`, `mother status <id> --format json` and the broker's snapshot / `query.list` / `query.get`
+records (additive). The runner writes `$RUNNER_DIR/status-lines.json` (`{updated_at, jobs: {<id>: <status object>}}`;
+non-terminal jobs plus terminal ones with a live supervisor) every `MOTHER_STATUS_LINES_INTERVAL`; the broker
+(`broker/statuslines.go`) reads it, cached by mtime, and adds nothing when it is missing or corrupt. A supervisor alive past
+`MOTHER_SUPERVISOR_OUTLIVE_WARN_S` after its job left `running` adds `⚠ supervisor has outlived the job's <state> state by
+Xm` to the text and raises `supervisor_outlived`.
 
 **Merge-gated `--depends-on`.** `_promote_ready` (`lib/state.sh`) releases a
 `queued` job only when `_dep_gate` says every dependency is `satisfied`:
@@ -658,13 +695,17 @@ holds on running jobs, see "Boundary holds (L4)"). It computes what it admits, h
   job-hours, exhaustion 0, 5h `k` calibrated). `mother status` adds a 2-line summary under `Concurrency:` and
   `limiter` in `--format json`. Runbook: `docs/runbooks/limiter-validation.md`.
 - **Wait reasons.** The tick gives every `ready`/`queued` job `limiter.wait` `{code, reason, source, advisory, would,
-  since}`: what ACTUALLY holds it, in dispatch's own order — `dep_wait`, `backoff` (future `not_before`),
-  `ratelimit_paused`, `quota_over_cap` (not for `force_start`), `low_disk`, `concurrency_full`, else `next`. `source`
+  since}`: what ACTUALLY holds it, in dispatch's own order — `dep_wait`, `backoff` (future `not_before`), `drained`
+  (`runner/drain.json` exists), `ratelimit_paused`, `quota_over_cap` (not for `force_start`), `supervisor_wait` (a
+  `runner/children/*.json` entry for the job has a live pid, or `runner/leases/<id>.json` is `offered`/`active`: the
+  previous run is still winding down, and dispatch never starts a second run on its worktree), `low_disk`,
+  `concurrency_full`, else `next`. The marker is dropped on every transition to `running` and on `mother resume`, so a
+  stale `next` cannot outlive the wait it described. `source`
   is `dispatch`; the limiter's own different decision rides in `would {code, reason}`. It is written (via the
   runner's `_limiter_apply_one`, which still only touches `data_class`/`limiter.*`) only when `code` changes; `since`
   moves only then. The same rows, oldest job first, are `waiting` in the block (`st["waiting"]` in `state.json`).
-  `mother list` appends `[WAIT <code>]` (not for `backoff`, which already shows `[BACKOFF …]`); `mother status <id>`
-  prints `Waiting: <reason>`. `awaiting` jobs are not "waiting" here.
+  `mother list` and `mother status <id>` no longer print the marker itself: they print the derived status line
+  (see "Status line" below). `awaiting` jobs are not "waiting" here.
 - **Broker.** The subscribe snapshot gains `limiter` (omitted when `mother limiter status --json` fails), hello
   lists the `limiter` category, and a block watcher (`broker/quotawatch.go`, shared with `quota`;
   `MOTHER_BROKER_LIMITER_SEC`, default 15) publishes a `limiter` event only when the block's content changes (it
@@ -804,7 +845,7 @@ New job fields:
 |---|---|---|
 | `data_class` | string | `company` (Carefeed origin owner, `MOTHER_PHI_REPOS`, or `MOTHER_COMPANY_REPOS`) or `personal`. Set at `mother add`; the tick fills it for older ready/queued jobs. |
 | `limiter.estimate` | object | `{usd_per_min, source: history\|fleet_p75\|default, basis: "<repo>+<actor>", samples, computed_at}` expected burn (MC-38). Refreshed at most hourly for non-running jobs. |
-| `limiter.wait` | object | `{code, reason, source: dispatch, advisory, would {code, reason}\|null, since}` why a `ready`/`queued` job has not started (L2, see "Wait reasons"). Rewritten only when `code` changes. Display only. |
+| `limiter.wait` | object | `{code, reason, source: dispatch, advisory, would {code, reason}\|null, since}` why a `ready`/`queued` job has not started (L2, see "Wait reasons"). Rewritten only when `code` changes; removed on resume and on every transition to `running`. Display only; the status line prefers live facts over it. |
 | `limiter.would` | object | `{code, reason, advisory, at}` the observe-only decision for a `ready` job (`admit`, `concurrency_full`, `backoff`, `ramp`, `budget_pace`, `reserve`, `interactive_personal`, `retry_after`). Display/audit only. |
 
 ## Quality gates

@@ -24,6 +24,8 @@ type commandRunner struct {
 	eventsDir string
 	extraEnv  []string // env to pass to the CLI (MOTHER_ROOT etc.)
 	acksDir   string   // $MOTHER_ROOT/acks — read-only, for attention_reasons
+	// status is the read-only view of runner/status-lines.json (status_line / status_facts); nil = none.
+	status *statusLineCache
 
 	quotaTimeout time.Duration // bound on `quota status --json`; 0 = defaultQuotaTimeout
 }
@@ -279,7 +281,7 @@ func (c *commandRunner) queryList(f listFilter) cmdResult {
 	records := c.store.list(f)
 	jobs := make([]json.RawMessage, len(records))
 	for i, r := range records {
-		jobs[i] = withAttentionReasons(r, c.acksDir)
+		jobs[i] = c.status.withStatus(withAttentionReasons(r, c.acksDir))
 	}
 	return ok(map[string]any{"jobs": jobs})
 }
@@ -297,7 +299,7 @@ func (c *commandRunner) queryGet(job string) cmdResult {
 	}
 	events := c.readEvents(job)
 	return ok(map[string]any{
-		"job":    withAttentionReasons(raw, c.acksDir),
+		"job":    c.status.withStatus(withAttentionReasons(raw, c.acksDir)),
 		"events": events,
 	})
 }
