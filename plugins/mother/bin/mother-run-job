@@ -1042,6 +1042,9 @@ _run_gates_observe() {
 # `.skip_gates_once` on the job: this run does not gate. One-shot: consumed only by a run that
 # would otherwise have gated, so the next run gates as usual.
 _gates_skip_once() {
+    # A worker never acts on the flag (the coordinator refuses to clear it), so a leftover flag
+    # on a worker-path job would otherwise skip gates on every worker run.
+    ! mother_worker_mode_active || return 1
     jq -e '.skip_gates_once != null' "$job_file" >/dev/null 2>&1 || return 1
     [ "${MOTHER_GATES_ENABLED:-1}" != "0" ] || return 1
     jq -e '((.crew.gates.checks // []) | length > 0) and (.crew.gates.mode != "enforce")' "$job_file" >/dev/null 2>&1 || return 1

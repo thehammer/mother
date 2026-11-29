@@ -294,3 +294,37 @@ JQ
     [ "$(_sg_field sg-g1 '.state')" = "awaiting" ]
     [ "$(_sg_field sg-g1 '.skip_gates_once // "none"')" = "none" ]
 }
+
+# ---------------------------------------------------------------------------
+# a leftover flag and the worker path
+
+_sg_ready_again() {   # <id> — a finished job re-queued as ready, flag untouched
+    local f="$JOBS_DIR/$1.json"
+    jq '.state = "ready" | .finished_at = null | .final_result_at = null' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+}
+
+@test "worker mode ignores a leftover skip_gates_once: gates run and the flag is untouched; a later non-worker run consumes it once" {
+    _sg_job sg-w1 "$(_sg_crew observe)"
+    # The flag as a resume --skip-gates leaves it (set directly: the owner guard is tested above).
+    local f="$JOBS_DIR/sg-w1.json"
+    jq '.state = "ready" | .skip_gates_once = {"at":"2026-01-01T00:00:00Z"}' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+    [ "$(_sg_field sg-w1 '.skip_gates_once != null')" = "true" ]
+
+    mkdir -p "$MOTHER_ROOT/outbox"
+    run env MOTHER_WORKER_MODE=1 MOTHER_WORKER_OUTBOX_DIR="$MOTHER_ROOT/outbox" mother-run-job sg-w1
+    [ "$status" -eq 0 ]
+    [ "$(_sg_events sg-w1 gates_skipped)" = "0" ]
+    [ "$(_sg_events sg-w1 gates_started)" = "1" ]
+    [ "$(_sg_field sg-w1 '.skip_gates_once != null')" = "true" ]
+
+    # Back on the legacy path the flag is honoured exactly once.
+    _sg_ready_again sg-w1
+    run mother-run-job sg-w1
+    [ "$status" -eq 0 ]
+    [ "$(_sg_events sg-w1 gates_skipped)" = "1" ]
+    [ "$(_sg_events sg-w1 gates_started)" = "1" ]
+    [ "$(_sg_field sg-w1 '.skip_gates_once // "none"')" = "none" ]
+    _sg_ready_again sg-w1
+    run mother-run-job sg-w1
+    [ "$(_sg_events sg-w1 gates_started)" = "2" ]
+}

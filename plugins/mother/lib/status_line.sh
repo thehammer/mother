@@ -180,13 +180,15 @@ def join_nn(a): a | map(select(. != null and . != "")) | join(", ");
 # directory search for every job that is not in the set (most of them). Call it in the shell that then
 # loops over jobs; without it each job does its own lookup, as before.
 mother_supervisor_index_load() {
-    local children_dir="${CHILDREN_DIR:-${RUNNER_DIR:-/nonexistent}/children}" files
+    local children_dir="${CHILDREN_DIR:-${RUNNER_DIR:-/nonexistent}/children}" f id
     MOTHER_SV_INDEX=" "
     MOTHER_SV_INDEX_LOADED=1
-    files=$(ls "$children_dir"/*.json 2>/dev/null) || files=""
-    [ -n "$files" ] || return 0
-    # shellcheck disable=SC2086
-    MOTHER_SV_INDEX=" $(jq -r '.job_id // empty' $files 2>/dev/null | tr '\n' ' ') "
+    # One jq per file: a truncated entry must not hide the entries after it.
+    for f in "$children_dir"/*.json; do
+        [ -f "$f" ] || continue
+        id=$(jq -r '.job_id // empty' "$f" 2>/dev/null) || id=""
+        [ -n "$id" ] && MOTHER_SV_INDEX="${MOTHER_SV_INDEX}${id} "
+    done
 }
 
 # mother_status_json_for_done <id> <state>: for a finished job nothing is running for (needs

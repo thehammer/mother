@@ -743,3 +743,18 @@ JQ
     MOTHER_STATUS_LINES_INTERVAL=0 mother-runner --status-lines-tick 3>&-
     [ "$(jq -r '.jobs["sl-1"].state' "$RUNNER_DIR/status-lines.json")" = "running" ]
 }
+
+@test "supervisor index: a truncated entry does not hide the entries after it" {
+    make_job si-1 succeeded
+    make_job si-2 succeeded
+    make_job si-3 succeeded
+    mkdir -p "$RUNNER_DIR/children"
+    echo '{"pid":1,"job_id":"si-1"}' > "$RUNNER_DIR/children/1.json"
+    printf '{"pid":2,"job_i' > "$RUNNER_DIR/children/2.json"
+    echo '{"pid":3,"job_id":"si-3"}' > "$RUNNER_DIR/children/3.json"
+    run bash -c "set -u; source '$_LIB_DIR/state.sh'; source '$_LIB_DIR/status_line.sh'; mother_supervisor_index_load; echo \"[\$MOTHER_SV_INDEX]\""
+    [ "$status" -eq 0 ]
+    [[ "$output" == *" si-1 "* ]]
+    [[ "$output" == *" si-3 "* ]]
+    [[ "$output" != *"si-2"* ]]
+}

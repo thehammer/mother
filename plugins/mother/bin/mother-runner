@@ -234,7 +234,7 @@ _track_child() {
     local pid="$1" job_id="$2"
     jq -nc --argjson pid "$pid" --arg job_id "$job_id" --arg started "$(_iso_now)" \
         '{pid: $pid, job_id: $job_id, started_at: $started}' \
-        > "$CHILDREN_DIR/$pid.json"
+        > "$CHILDREN_DIR/$pid.json.tmp.$$" && mv "$CHILDREN_DIR/$pid.json.tmp.$$" "$CHILDREN_DIR/$pid.json"
 }
 
 _reap_children() {
