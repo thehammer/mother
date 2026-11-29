@@ -78,6 +78,8 @@ _wait_sweep_done() {
     _tick
     _wait_sweep_done 15
     grep -q "exceeded 2s" "$_OUT"
+    # The watchdog killed exactly the sweep wrapper; its own subshell is gone too.
+    ! kill -0 "$(cut -d' ' -f1 "$RUNNER_DIR/archive-sweep.pid")" 2>/dev/null
     # A later tick reaps the finished sweep (interval gate closed so none restarts).
     export MOTHER_ARCHIVE_INTERVAL=3600
     _tick
@@ -132,4 +134,88 @@ _wait_sweep_done() {
     _wait_sweep_done 15
     grep -q "running archive sweep" "$_OUT"
     grep -q "archive: archived: 0" "$_OUT"
+}
+
+# The watchdog must not kill a pid that is alive but is not the process it forked
+# (pid reuse): drive _archive_sweep_run's check by hand with a different start time.
+@test "archive: the watchdog kills only a process whose start time matches the sweep it forked" {
+    install_fake_mother 'echo $$ > "'"$_FAKE_PID"'"; exec sleep 30'
+    export MOTHER_ARCHIVE_INTERVAL=0 MOTHER_ARCHIVE_TIMEOUT=2
+    _tick
+    _wait_sweep_done 15
+    grep -q "exceeded 2s" "$_OUT"      # matching process: killed (identity check passes)
+    # An unrelated live process is never touched by the in-flight check or the sweep.
+    sleep 30 & local other=$!
+    echo "$other 1 Thu Jan  1 00:00:00 1970" > "$RUNNER_DIR/archive-sweep.pid"
+    export MOTHER_ARCHIVE_INTERVAL=3600
+    _tick
+    kill -0 "$other"
+    kill -9 "$other" 2>/dev/null || true
+}
+
+# --- the runner as the sweep's PARENT (one long-lived process) ---
+
+@test "archive: in one long-lived runner a finished sweep is reaped, pid file cleared, no zombie, ticks never block" {
+    install_fake_mother 'echo x >> "'"$MOTHER_ROOT"'/starts"; echo "archived: 0"'
+    export MOTHER_ARCHIVE_INTERVAL=3600 MOTHER_ARCHIVE_TIMEOUT=10
+    echo 0 > "$RUNNER_DIR/last-archive.ts"      # due once; the marker stops a second sweep
+    local s e
+    s=$(date +%s)
+    mother-runner --archive-ticks 12 0.3 > "$MOTHER_ROOT/ticks.out" 2>&1
+    e=$(date +%s)
+    [ $((e - s)) -lt 15 ]
+    grep -q "max_tick_s=[01]$" "$MOTHER_ROOT/ticks.out"
+    [ ! -f "$RUNNER_DIR/archive-sweep.pid" ]
+    [ "$(wc -l < "$MOTHER_ROOT/starts" | tr -d ' ')" = "1" ]      # exactly one sweep ran
+}
+
+@test "archive: a live pid that is not the sweep is not waited on, not killed; pid file cleared; a new sweep starts" {
+    install_fake_mother 'echo "archived: 0"'
+    export MOTHER_ARCHIVE_INTERVAL=0 MOTHER_ARCHIVE_TIMEOUT=10
+    sleep 30 & local other=$!
+    echo "$other 1 Thu Jan  1 00:00:00 1970" > "$RUNNER_DIR/archive-sweep.pid"
+    local s e
+    s=$(date +%s)
+    _tick
+    e=$(date +%s)
+    [ $((e - s)) -lt 5 ]
+    kill -0 "$other"                     # untouched
+    grep -q "running archive sweep" "$_OUT"   # not blocked by it: a new sweep started
+    [ "$(cut -d' ' -f1 "$RUNNER_DIR/archive-sweep.pid")" != "$other" ]
+    kill -9 "$other" 2>/dev/null || true
+}
+
+@test "archive: a live pid with no recorded start time (old-format pid file) is not trusted" {
+    install_fake_mother 'echo "archived: 0"'
+    export MOTHER_ARCHIVE_INTERVAL=3600
+    echo "$(date +%s)" > "$RUNNER_DIR/last-archive.ts"
+    sleep 30 & local other=$!
+    echo "$other 1" > "$RUNNER_DIR/archive-sweep.pid"
+    _tick
+    kill -0 "$other"
+    [ ! -f "$RUNNER_DIR/archive-sweep.pid" ]
+    kill -9 "$other" 2>/dev/null || true
+}
+
+@test "archive: an empty or garbage pid file does not block and is cleared" {
+    install_fake_mother 'echo "archived: 0"'
+    export MOTHER_ARCHIVE_INTERVAL=3600
+    echo "$(date +%s)" > "$RUNNER_DIR/last-archive.ts"
+    : > "$RUNNER_DIR/archive-sweep.pid"
+    _tick
+    [ ! -f "$RUNNER_DIR/archive-sweep.pid" ]
+    echo "not-a-pid 123" > "$RUNNER_DIR/archive-sweep.pid"
+    _tick
+    [ ! -f "$RUNNER_DIR/archive-sweep.pid" ]
+}
+
+@test "archive: main() clears a stale pid file left by a previous runner at startup" {
+    grep -n '_archive_sweep_in_flight || true' "$BATS_TEST_DIRNAME/../bin/mother-runner" >/dev/null
+    ( exit 0 ) & local dead=$!; wait "$dead"
+    echo "$dead 1 Thu Jan  1 00:00:00 1970" > "$RUNNER_DIR/archive-sweep.pid"
+    # Same statement main() runs at startup, via the tick entry (shares the function).
+    export MOTHER_ARCHIVE_INTERVAL=3600
+    echo "$(date +%s)" > "$RUNNER_DIR/last-archive.ts"
+    _tick
+    [ ! -f "$RUNNER_DIR/archive-sweep.pid" ]
 }

@@ -441,7 +441,7 @@ _worker_pid() { { cat "$WORKER_PIDFILE" 2>/dev/null || true; } | tr -dc '0-9'; }
 # (runner/worker-local.start). Nothing under the worker's own root is ever read for it: an agent running below the
 # worker can write there. The start time is verified once per pid (a recycled pid has another start time and a
 # different command), then `kill -0` is enough.
-_proc_start() { ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //'; }
+_proc_start() { ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//'; }
 
 _WORKER_VERIFIED_PID=""
 _worker_alive() {
@@ -1484,22 +1484,38 @@ _prune_temps_startup() {
     "$MOTHER_BIN_DIR/mother" prune-temps 2>&1 | while read -r line; do _log "prune-temps: $line"; done
 }
 
-# _archive_sweep_in_flight -> 0 when a detached archive sweep is still running.
-# Cheap and non-blocking (`kill -0` plus one `ps`). A pid file whose pid is dead,
-# or has been reused by something that is not a mother-runner process (a previous
-# runner instance died mid-sweep), counts as finished: it is reaped (`wait` on an
-# already-dead child is harmless; on a non-child it just errors) and removed.
+# _proc_start <pid> -> the process start time as `ps` prints it (empty when the
+# pid does not exist). Used as an identity token: a reused pid has a different
+# start time, and it does not depend on any process's command name.
+_proc_start() {
+    ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//'
+}
+
+# _archive_sweep_in_flight -> 0 when the detached archive sweep is still running.
+# NEVER blocks the loop. The pid file is "<pid> <epoch> <lstart>"; the sweep is
+# "ours and alive" only when the pid exists, is not a zombie, and its start time
+# equals the recorded one (so a reused pid, or any unrelated process, is never
+# mistaken for it). `wait` is called only when the process is gone or a zombie
+# (an already-exited child: returns at once; on a non-child it just errors);
+# a live process that is not the sweep is never waited on, killed or kept.
 _archive_sweep_in_flight() {
-    local pidfile="$RUNNER_DIR/archive-sweep.pid" pid=""
+    local pidfile="$RUNNER_DIR/archive-sweep.pid" pid="" _ts="" recorded="" st=""
     [ -f "$pidfile" ] || return 1
-    read -r pid _ < "$pidfile" 2>/dev/null || true
+    read -r pid _ts recorded < "$pidfile" 2>/dev/null || true
     case "$pid" in ''|*[!0-9]*) rm -f "$pidfile"; return 1 ;; esac
-    if kill -0 "$pid" 2>/dev/null \
-       && ps -p "$pid" -o command= 2>/dev/null | grep -q "mother-runner"; then
+    if ! kill -0 "$pid" 2>/dev/null; then
+        wait "$pid" 2>/dev/null || true     # dead child: reaps at once
+        rm -f "$pidfile"
+        return 1
+    fi
+    st=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ')
+    case "$st" in
+        Z*) wait "$pid" 2>/dev/null || true; rm -f "$pidfile"; return 1 ;;   # zombie: exited, reaps at once
+    esac
+    if [ -n "$recorded" ] && [ "$(_proc_start "$pid")" = "$recorded" ]; then
         return 0
     fi
-    wait "$pid" 2>/dev/null
-    rm -f "$pidfile"
+    rm -f "$pidfile"    # alive but not the sweep we recorded: not ours, no wait
     return 1
 }
 
@@ -1512,9 +1528,15 @@ _archive_sweep_run() {
         "$MOTHER_BIN_DIR/mother" archive --older-than "$MOTHER_ARCHIVE_OLDER_THAN" 2>&1 | while read -r line; do _log "archive: $line"; done
     ) &
     local sweep_pid=$!
+    local sweep_start; sweep_start=$(_proc_start "$sweep_pid")
     (
         sleep "$MOTHER_ARCHIVE_TIMEOUT"
-        kill -9 "$sweep_pid" 2>/dev/null && : > "$timeout_flag"
+        # Exact pid, and only if it is still the process we forked (a pid
+        # reused after the wrapper exited has a different start time).
+        if kill -0 "$sweep_pid" 2>/dev/null && [ -n "$sweep_start" ] \
+           && [ "$(_proc_start "$sweep_pid")" = "$sweep_start" ]; then
+            kill -9 "$sweep_pid" 2>/dev/null && : > "$timeout_flag"
+        fi
     ) &
     local watchdog_pid=$!
     wait "$sweep_pid" 2>/dev/null
@@ -1536,12 +1558,22 @@ _archive_sweep_run() {
 # this function forks it and returns at once, so the single-threaded `_loop`
 # never waits on it (a sweep that re-attempts hundreds of deferred teardowns,
 # each with `gh`/`docker`, used to hold up dispatch for the full timeout every
-# hour). The watchdog lives inside the detached subshell. Its pid is recorded in
-# $RUNNER_DIR/archive-sweep.pid; while that pid is alive no second sweep starts,
-# even if the interval gate says due. Caveat: the watchdog kills the sweep
-# wrapper but does not reach a stuck `gh`/`docker`/`git` grandchild (bash without
-# job control keeps pipeline members in the script's process group); that is an
-# acceptable trade, the daemon stays responsive either way.
+# hour). The watchdog lives inside the detached subshell. Its pid and start
+# time are recorded in $RUNNER_DIR/archive-sweep.pid; while that exact process
+# is alive no second sweep starts, even if the interval gate says due. Caveat:
+# the watchdog kills the sweep wrapper but does not reach a stuck
+# `gh`/`docker`/`git` grandchild (bash without job control keeps pipeline
+# members in the script's process group); acceptable, the daemon stays
+# responsive either way.
+#
+# Shutdown: `_on_signal` only sets SHUTDOWN and `_drain` counts job children
+# only, so a running sweep is neither waited for nor killed; it finishes under
+# its own watchdog and gc. A restarted runner sees the live pid file entry
+# (pid + start time match) and does not start a second sweep.
+#
+# Window: the pid file is written after the fork, so for a few milliseconds a
+# sweep runs with no pid file. The marker, written first, still prevents a
+# retry within MOTHER_ARCHIVE_INTERVAL.
 _maybe_archive() {
     local marker="$RUNNER_DIR/last-archive.ts"
     local now last
@@ -1558,7 +1590,8 @@ _maybe_archive() {
         # every tick.
         echo "$now" > "$marker"
         _archive_sweep_run </dev/null &
-        echo "$! $now" > "$RUNNER_DIR/archive-sweep.pid"
+        local sweep=$!
+        echo "$sweep $now $(_proc_start "$sweep")" > "$RUNNER_DIR/archive-sweep.pid"
     fi
 }
 
@@ -3254,6 +3287,20 @@ case "${1:-}" in
         # marker. Used by archive_watchdog.bats.
         # Usage: mother-runner --archive-tick
         _maybe_archive
+        exit 0
+        ;;
+    --archive-ticks)
+        # Test entry point: run _maybe_archive N times in ONE process (so the
+        # sweep is this process's child), sleeping S seconds between ticks.
+        # Prints the longest tick in whole seconds as "max_tick_s=<n>".
+        # Usage: mother-runner --archive-ticks N S
+        _n="${2:-1}"; _s="${3:-0.3}"; _max=0
+        while [ "$_n" -gt 0 ]; do
+            _t0=$(date +%s); _maybe_archive; _t1=$(date +%s)
+            [ $((_t1 - _t0)) -le "$_max" ] || _max=$((_t1 - _t0))
+            _n=$((_n - 1)); sleep "$_s"
+        done
+        echo "max_tick_s=$_max"
         exit 0
         ;;
     --backup-tick)
