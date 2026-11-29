@@ -23,6 +23,9 @@ _MOTHER_SELF="$(cd "$(dirname "$_MOTHER_RAW")" && pwd -P)"
 # tick. On SIGTERM/SIGINT, stops accepting new work and waits up to
 # MOTHER_SHUTDOWN_GRACE seconds for in-flight jobs before exiting.
 #
+# The hourly archive sweep (and gc after it) runs detached from this loop
+# (see _maybe_archive); the loop never waits for it.
+#
 # On startup, any jobs in `running` state whose worker pid is gone are marked
 # failed with reason=runner_died (crash recovery). Jobs whose worker is still
 # alive are left alone (no re-adoption). Legacy records without `worker_pid`
@@ -1481,61 +1484,81 @@ _prune_temps_startup() {
     "$MOTHER_BIN_DIR/mother" prune-temps 2>&1 | while read -r line; do _log "prune-temps: $line"; done
 }
 
+# _archive_sweep_in_flight -> 0 when a detached archive sweep is still running.
+# Cheap and non-blocking (`kill -0` plus one `ps`). A pid file whose pid is dead,
+# or has been reused by something that is not a mother-runner process (a previous
+# runner instance died mid-sweep), counts as finished: it is reaped (`wait` on an
+# already-dead child is harmless; on a non-child it just errors) and removed.
+_archive_sweep_in_flight() {
+    local pidfile="$RUNNER_DIR/archive-sweep.pid" pid=""
+    [ -f "$pidfile" ] || return 1
+    read -r pid _ < "$pidfile" 2>/dev/null || true
+    case "$pid" in ''|*[!0-9]*) rm -f "$pidfile"; return 1 ;; esac
+    if kill -0 "$pid" 2>/dev/null \
+       && ps -p "$pid" -o command= 2>/dev/null | grep -q "mother-runner"; then
+        return 0
+    fi
+    wait "$pid" 2>/dev/null
+    rm -f "$pidfile"
+    return 1
+}
+
+# _archive_sweep_run — body of the detached sweep subshell: `mother archive`
+# raced against a MOTHER_ARCHIVE_TIMEOUT watchdog, then gc after a clean finish.
+_archive_sweep_run() {
+    local timeout_flag="$RUNNER_DIR/archive-sweep-timed-out.flag"
+    rm -f "$timeout_flag"
+    (
+        "$MOTHER_BIN_DIR/mother" archive --older-than "$MOTHER_ARCHIVE_OLDER_THAN" 2>&1 | while read -r line; do _log "archive: $line"; done
+    ) &
+    local sweep_pid=$!
+    (
+        sleep "$MOTHER_ARCHIVE_TIMEOUT"
+        kill -9 "$sweep_pid" 2>/dev/null && : > "$timeout_flag"
+    ) &
+    local watchdog_pid=$!
+    wait "$sweep_pid" 2>/dev/null
+    # Sweep is done either way (finished or killed): reap the watchdog too.
+    kill "$watchdog_pid" 2>/dev/null
+    wait "$watchdog_pid" 2>/dev/null
+    if [ -f "$timeout_flag" ]; then
+        _log "archive: sweep exceeded ${MOTHER_ARCHIVE_TIMEOUT}s, killed pid $sweep_pid; it will retry next interval"
+        rm -f "$timeout_flag"
+    else
+        # Disk hygiene rides along with the retention sweep (own watchdog).
+        # Skipped after a wedged archive: something is already stuck.
+        _run_gc_bounded
+    fi
+}
+
+# _maybe_archive: run retention at most once per MOTHER_ARCHIVE_INTERVAL seconds,
+# keyed off a timestamp file so it survives restarts. The sweep runs DETACHED:
+# this function forks it and returns at once, so the single-threaded `_loop`
+# never waits on it (a sweep that re-attempts hundreds of deferred teardowns,
+# each with `gh`/`docker`, used to hold up dispatch for the full timeout every
+# hour). The watchdog lives inside the detached subshell. Its pid is recorded in
+# $RUNNER_DIR/archive-sweep.pid; while that pid is alive no second sweep starts,
+# even if the interval gate says due. Caveat: the watchdog kills the sweep
+# wrapper but does not reach a stuck `gh`/`docker`/`git` grandchild (bash without
+# job control keeps pipeline members in the script's process group); that is an
+# acceptable trade, the daemon stays responsive either way.
 _maybe_archive() {
-    # Run retention at most once per MOTHER_ARCHIVE_INTERVAL seconds, keyed off
-    # a timestamp file so it survives restarts.
     local marker="$RUNNER_DIR/last-archive.ts"
     local now last
     now=$(date +%s)
     last=0
     [ -f "$marker" ] && last=$(cat "$marker" 2>/dev/null || echo 0)
+    # Reaps a finished sweep (and clears a stale pid file) even when not due.
+    if _archive_sweep_in_flight; then
+        return 0
+    fi
     if [ $((now - last)) -ge "$MOTHER_ARCHIVE_INTERVAL" ]; then
         _log "running archive sweep (older-than=${MOTHER_ARCHIVE_OLDER_THAN}d)"
-        # Write the marker BEFORE running, not after. `_loop` is single-threaded
-        # and every tick after this one is blocked on this call returning, so a
-        # sweep that hangs (gh/docker/git wedged, TCC prompt with no UI session
-        # to answer it, whatever) must not also get retried every tick once the
-        # watchdog below frees the loop — see the 2026-08-12 bug report on this
-        # function for the incident that motivated the timeout.
+        # Marker BEFORE starting, so a sweep that hangs or dies is not retried
+        # every tick.
         echo "$now" > "$marker"
-        # Bound the sweep with a watchdog instead of trusting it to return: a
-        # wedged `mother archive` (gh/docker/git stuck, a TCC prompt with no
-        # UI session to answer it, whatever) used to block this loop — and
-        # therefore all job dispatch — forever, silently, since the daemon's
-        # stderr is discarded. The pipe into the logging loop is still here,
-        # just run in the background so it can be raced against a timer.
-        # Caveat: killing $sweep_pid frees the loop but does not reach any
-        # grandchild (a stuck `gh`/`docker`/`git` call) it may have spawned —
-        # bash without job control puts pipeline members in the script's own
-        # process group, so there is no safe "kill the whole tree" short of
-        # enabling monitor mode daemon-wide. That's an acceptable trade for
-        # now: the daemon staying responsive matters more than reaping an
-        # orphaned, already-wedged grandchild. See the 2026-08-12 bug report
-        # for the incident that motivated this.
-        local timeout_flag="$RUNNER_DIR/archive-sweep-timed-out.flag"
-        rm -f "$timeout_flag"
-        (
-            "$MOTHER_BIN_DIR/mother" archive --older-than "$MOTHER_ARCHIVE_OLDER_THAN" 2>&1 | while read -r line; do _log "archive: $line"; done
-        ) &
-        local sweep_pid=$!
-        (
-            sleep "$MOTHER_ARCHIVE_TIMEOUT"
-            kill -9 "$sweep_pid" 2>/dev/null && : > "$timeout_flag"
-        ) &
-        local watchdog_pid=$!
-        wait "$sweep_pid" 2>/dev/null
-        # Sweep is done either way (finished or killed) — the race is over,
-        # so reap the watchdog too instead of leaving it to fire uselessly.
-        kill "$watchdog_pid" 2>/dev/null
-        wait "$watchdog_pid" 2>/dev/null
-        if [ -f "$timeout_flag" ]; then
-            _log "archive: sweep exceeded ${MOTHER_ARCHIVE_TIMEOUT}s, killed pid $sweep_pid — dispatch resumes; it will retry next interval"
-            rm -f "$timeout_flag"
-        else
-            # Disk hygiene rides along with the retention sweep (own watchdog).
-            # Skipped after a wedged archive: something is already stuck.
-            _run_gc_bounded
-        fi
+        _archive_sweep_run </dev/null &
+        echo "$! $now" > "$RUNNER_DIR/archive-sweep.pid"
     fi
 }
 
@@ -3130,6 +3153,7 @@ main() {
     _log "mother-runner started (pid $$, concurrency=$MOTHER_CONCURRENCY [$MOTHER_CONCURRENCY_SOURCE], poll=${MOTHER_POLL_INTERVAL}s)"
     [ ! -f "$RUNNER_DIR/drain.json" ] || _log "drain flag present: dispatch stays DRAINING until \`mother undrain\`"
     _recover_stale_locks
+    _archive_sweep_in_flight || true   # clear a pid file left by a previous instance
     _prune_temps_startup
     _rebuild_active_index
     # A runner started with worker-path state on disk (or upgraded from before the marker): one grep pass decides.
