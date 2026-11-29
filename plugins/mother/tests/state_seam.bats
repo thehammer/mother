@@ -998,9 +998,10 @@ _ss_go_list() {
     [ "$status" -eq 0 ]
     [ "$(jq -r '.activity' "$SS_C/jobs/$id.json")" = "gating" ]
     [ "$(jq -r '.gates_live' "$SS_C/jobs/$id.json")" = "null" ]
-    ! _ss_audit_keys "$SS_C" ownership | grep -qx "gates_live"
-    ! _ss_audit_keys "$SS_C" invalid | grep -qx "gates_live"
-    _ss_audit_keys "$SS_C" ownership | grep -qx "skip_gates_once"
+    # (a negated command never fails a bats test, so test the refusal list explicitly)
+    local refused; refused=$(_ss_audit_keys "$SS_C" ownership; _ss_audit_keys "$SS_C" invalid)
+    if grep -qx "gates_live" <<<"$refused"; then echo "gates_live was refused: $refused"; return 1; fi
+    grep -qx "skip_gates_once" <<<"$refused"
 }
 
 @test "ownership: a terminal state is never left, running is refused after a cancel, and an unknown state value is refused" {
