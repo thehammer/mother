@@ -986,6 +986,23 @@ _ss_go_list() {
     [ "$(jq -r '.pending_answer' "$SS_C/jobs/$id.json")" = "null" ]
 }
 
+@test "ownership: a worker's gates_live writes are accepted and not audited; skip_gates_once is the owner's and is refused" {
+    local id="own-gl" ops="$BATS_TEST_TMPDIR/gl.ndjson"
+    _ss_seed_hand "$id"
+    {
+        _ss_op 1 job.set '{"set":{"activity":"gating","gates_live":{"attempt":1,"max_attempts":2,"started_at":"2026-11-28T21:48:39Z","head_sha":"abc"}},"del":[]}'
+        _ss_op 2 job.set '{"set":{"gates_live":null},"del":[]}'
+        _ss_op 3 job.set '{"set":{"skip_gates_once":null},"del":[]}'
+    } > "$ops"
+    _ss_replay_to "$SS_C" "$id" "$ops"
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '.activity' "$SS_C/jobs/$id.json")" = "gating" ]
+    [ "$(jq -r '.gates_live' "$SS_C/jobs/$id.json")" = "null" ]
+    ! _ss_audit_keys "$SS_C" ownership | grep -qx "gates_live"
+    ! _ss_audit_keys "$SS_C" invalid | grep -qx "gates_live"
+    _ss_audit_keys "$SS_C" ownership | grep -qx "skip_gates_once"
+}
+
 @test "ownership: a terminal state is never left, running is refused after a cancel, and an unknown state value is refused" {
     local id="own-term" ops="$BATS_TEST_TMPDIR/term.ndjson"
     _ss_seed_hand "$id"

@@ -14,7 +14,7 @@ func TestCheckJobSet(t *testing.T) {
 		del  []string
 	}{
 		{"pending_answer null", map[string]json.RawMessage{"pending_answer": raw("null")}, nil},
-		{"worker keys", map[string]json.RawMessage{"session_id": raw(`"u"`), "activity": raw(`"gating"`), "gates": raw(`{}`)}, []string{"limiter_hold"}},
+		{"worker keys", map[string]json.RawMessage{"session_id": raw(`"u"`), "activity": raw(`"gating"`), "gates": raw(`{}`), "gates_live": raw(`{"attempt":1}`)}, []string{"limiter_hold"}},
 		{"state running->awaiting", map[string]json.RawMessage{"state": raw(`"awaiting"`)}, nil},
 		{"pending_answer delete", nil, []string{"pending_answer"}},
 	}
@@ -36,6 +36,7 @@ func TestCheckJobSet(t *testing.T) {
 		{"state non-string", map[string]json.RawMessage{"state": raw(`1`)}, nil, "state"},
 		{"state delete", nil, []string{"state"}, "state"},
 		{"tier", map[string]json.RawMessage{"current_tier": raw(`"tier_3"`)}, nil, "current_tier"},
+		{"skip_gates_once is the owner's", map[string]json.RawMessage{"skip_gates_once": raw("null")}, nil, "skip_gates_once"},
 		{"unknown", map[string]json.RawMessage{"zzz": raw("1")}, nil, "zzz"},
 		{"delete coordinator key", nil, []string{"escalation_count"}, "escalation_count"},
 	}

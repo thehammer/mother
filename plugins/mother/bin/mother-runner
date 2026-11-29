@@ -1677,6 +1677,7 @@ _write_status_lines() {
         block=$("$MOTHER_BIN_DIR/mother-limiter" status --json --root "$MOTHER_ROOT" 2>/dev/null </dev/null) || block="null"
         printf '%s' "$block" | jq -e 'type == "object" and .v == 1' >/dev/null 2>&1 || block="null"
     fi
+    mother_supervisor_index_load
     while IFS= read -r jf; do
         [ -n "$jf" ] && [ -f "$jf" ] || continue
         id=$(basename "$jf" .json)

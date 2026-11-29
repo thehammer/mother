@@ -246,3 +246,30 @@ func TestStatusLine_queryGetSeesUpdatedFileWithoutRestart(t *testing.T) {
 		t.Fatalf("after update: %v", got)
 	}
 }
+
+// A line derived while the job was `running` must not be shown once the job's record says `succeeded`
+// (the file is only refreshed every few seconds); a line for the state the record is in is shown.
+func TestStatusLine_lineDerivedForAnotherStateIsDropped(t *testing.T) {
+	th, path := statusFixture(t) // j-gating is `ready`
+	doc := func(state string) string {
+		b, _ := json.Marshal(map[string]any{
+			"updated_at": "2026-11-28T22:00:00Z",
+			"jobs": map[string]any{"j-gating": map[string]any{
+				"phase": "running", "reason": "worker", "text": "running: starting", "state": state,
+				"since": nil, "supervisor_pid": nil, "gate": nil, "outlived_s": nil,
+			}},
+		})
+		return string(b)
+	}
+	writeStatusFile(t, path, doc("running"))
+	for where, byID := range slViews(t, th) {
+		requireNoStatus(t, where+" stale line", byID["j-gating"])
+	}
+	writeStatusFile(t, path, doc("ready"))
+	time.Sleep(10 * time.Millisecond)
+	for where, byID := range slViews(t, th) {
+		if byID["j-gating"]["status_line"] != "running: starting" {
+			t.Errorf("%s: matching-state line dropped: %v", where, byID["j-gating"])
+		}
+	}
+}

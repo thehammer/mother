@@ -29,7 +29,9 @@
 # The derivation, as a jq program. Inputs (--argjson): now (epoch), sv (supervisor pid, 0 = worker
 # lease with no pid, null = none), cur (gates current.json or null), drain (drain.json or null),
 # ysince (ISO of the first quota_release_waiting_on_supervisor event after the resume, or ""),
-# block (limiter block or null), warn (outlive threshold, seconds).
+# block (limiter block or null), warn (outlive threshold, seconds), rsince (ISO of the last transition to
+# ready: the later of resumed_at and the last continuation_queued event; "" when unknown, in which case
+# no `since` and no outlived_s are claimed).
 _MOTHER_STATUS_LINE_JQ='
 def iso2e: if type == "string" and length > 0 then (sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch null) else null end;
 def hhmm: iso2e | if . == null then null else strftime("%H:%M UTC") end;
@@ -94,7 +96,11 @@ def join_nn(a): a | map(select(. != null and . != "")) | join(", ");
         res("running"; "limiter"; "worker, limiter hold at next boundary (\($j.limiter_hold.reason // $j.limiter_hold.code // "hold"))"; null)
       end
     else
-      res("running"; "worker"; join_nn([ "worker (\(if $act == "" then "first attempt" else $act end))", since_dur($j.started_at) ]); null)
+      if $sv == null then
+        res("running"; "worker"; "starting"; null)
+      else
+        res("running"; "worker"; join_nn([ "worker (\(if $act == "" then "first attempt" else $act end))", since_dur($j.started_at) ]); null)
+      end
     end
   elif $st == "awaiting" then
     ($j.paused_reason // "") as $pr
@@ -123,7 +129,7 @@ def join_nn(a): a | map(select(. != null and . != "")) | join(", ");
         res("running"; "gates_running";
             "gates of the previous run" + pidtag + ", " + join_nn([ $gname, $att, $gdur ]) + "; the resumed run starts when it exits"; null)
       else
-        (if $ysince != "" then $ysince else ($j.resumed_at // null) end) as $since
+        (if $ysince != "" then $ysince elif $rsince != "" then $rsince else null end) as $since
         | res("held"; "supervisor_wait"; "waiting on " + (if $sv > 0 then "supervisor pid \($sv)" else "the previous run" end) + " to exit"; $since)
       end
     elif $st == "queued" then
@@ -152,7 +158,7 @@ def join_nn(a): a | map(select(. != null and . != "")) | join(", ");
 ) as $r
 | ($st == "succeeded" or $st == "failed" or $st == "cancelled") as $terminal
 | (if $sv != null and $sv > 0 and $st != "running" then
-     ((if $st == "ready" or $st == "queued" then ($j.resumed_at // $j.created_at)
+     ((if $st == "ready" or $st == "queued" then (if $rsince != "" then $rsince else null end)
        elif $st == "awaiting" then $j.paused_at
        else $j.finished_at end) | iso2e) as $e
      | (if $e == null then null else ($now - $e) end)
@@ -166,26 +172,66 @@ def join_nn(a): a | map(select(. != null and . != "")) | join(", ");
    else . end)
 | . + {supervisor_pid: (if $sv != null and $sv > 0 then $sv else null end),
        gate: (if $gate != null and ($st == "running" or $st == "ready" or $st == "queued") and $act == "gating" then $gate else null end),
-       outlived_s: $out}
+       outlived_s: $out, state: $st}
 '
+
+# mother_supervisor_index_load: remember, once per invocation, which jobs have a supervisor entry at all
+# (one jq over runner/children/*.json). With it loaded, mother_job_status_json skips the per-job
+# directory search for every job that is not in the set (most of them). Call it in the shell that then
+# loops over jobs; without it each job does its own lookup, as before.
+mother_supervisor_index_load() {
+    local children_dir="${CHILDREN_DIR:-${RUNNER_DIR:-/nonexistent}/children}" files
+    MOTHER_SV_INDEX=" "
+    MOTHER_SV_INDEX_LOADED=1
+    files=$(ls "$children_dir"/*.json 2>/dev/null) || files=""
+    [ -n "$files" ] || return 0
+    # shellcheck disable=SC2086
+    MOTHER_SV_INDEX=" $(jq -r '.job_id // empty' $files 2>/dev/null | tr '\n' ' ') "
+}
+
+# mother_status_json_for_done <id> <state>: for a finished job nothing is running for (needs
+# mother_supervisor_index_load to have run), print the constant status object and return 0 without
+# touching the job file. Returns 1 when the full derivation is needed.
+mother_status_json_for_done() {
+    local id="$1" state="$2"
+    case "$state" in succeeded|failed|cancelled) ;; *) return 1 ;; esac
+    [ "${MOTHER_SV_INDEX_LOADED:-0}" = "1" ] || return 1
+    [[ "${MOTHER_SV_INDEX:- }" != *" $id "* ]] || return 1
+    ! mother_job_is_leased "$id" || return 1
+    printf '{"phase":"done","reason":"done","since":null,"text":"%s","supervisor_pid":null,"gate":null,"outlived_s":null,"state":"%s"}\n' "$state" "$state"
+}
+
+_MOTHER_STATUS_FALLBACK='{"phase":"waiting","reason":"next","text":"waiting: next to start","since":null,"supervisor_pid":null,"gate":null,"outlived_s":null}'
 
 mother_job_status_json() {
     local job_file="$1" block="${2:-null}"
-    local id state act sv="null" pid cur="null" drain="null" ysince="" now att resumed
+    local id state act sv="null" pid cur="null" drain="null" ysince="" now att resumed rsince="" ctime
 
-    [ -r "$job_file" ] || { printf '%s\n' '{"phase":"waiting","reason":"next","text":"waiting: next to start","since":null,"supervisor_pid":null,"gate":null,"outlived_s":null}'; return 0; }
+    [ -r "$job_file" ] || { printf '%s\n' "$_MOTHER_STATUS_FALLBACK"; return 0; }
     printf '%s' "$block" | jq -e 'type == "object"' >/dev/null 2>&1 || block="null"
-    { read -r id; read -r state; read -r act; read -r att; read -r resumed; } < <(
-        jq -r '(.id // ""), (.state // ""), (.activity // ""), (.gates_live.attempt // ""), (.resumed_at // "")' "$job_file" 2>/dev/null)
-    now=$(date +%s)
+    { read -r id; read -r state; read -r act; read -r att; read -r resumed; read -r now; } < <(
+        jq -r '(.id // ""), (.state // ""), (.activity // ""), (.gates_live.attempt // ""), (.resumed_at // ""), (now | floor)' "$job_file" 2>/dev/null)
+    case "${now:-}" in ''|*[!0-9]*) now=$(date +%s) ;; esac
 
     if [ -n "${id:-}" ]; then
-        if pid=$(mother_supervisor_pid_for_job "$id" 2>/dev/null); then
+        if [ "${MOTHER_SV_INDEX_LOADED:-0}" = "1" ] && [[ "${MOTHER_SV_INDEX:- }" != *" $id "* ]]; then
+            :   # no supervisor entry for this job at all
+        elif pid=$(mother_supervisor_pid_for_job "$id" 2>/dev/null); then
             sv="$pid"
-        elif mother_job_is_leased "$id"; then
+        fi
+        if [ "$sv" = "null" ] && mother_job_is_leased "$id"; then
             sv=0
         fi
     fi
+
+    # A finished job with nothing still running for it just prints its state: no derivation.
+    case "$state" in
+        succeeded|failed|cancelled)
+            if [ "$sv" = "null" ]; then
+                printf '{"phase":"done","reason":"done","since":null,"text":"%s","supervisor_pid":null,"gate":null,"outlived_s":null,"state":"%s"}\n' "$state" "$state"
+                return 0
+            fi ;;
+    esac
 
     if [ -n "${att:-}" ] && [ -r "${MOTHER_ROOT:-/nonexistent}/crew/$id/gates/$att/current.json" ]; then
         cur=$(jq -c 'if type == "object" then . else null end' "$MOTHER_ROOT/crew/$id/gates/$att/current.json" 2>/dev/null) || cur="null"
@@ -195,16 +241,27 @@ mother_job_status_json() {
         drain=$(jq -c 'if type == "object" then . else {} end' "$RUNNER_DIR/drain.json" 2>/dev/null) || drain='{}'
         [ -n "$drain" ] || drain='{}'
     fi
-    if [ "$sv" != "null" ] && [ "$state" = "ready" ] && [ "$act" != "gating" ] && [ -f "${EVENTS_DIR:-/nonexistent}/$id.jsonl" ]; then
-        ysince=$(jq -rs --arg r "$resumed" '
-            [ .[] | select(.kind == "quota_release_waiting_on_supervisor" and (.ts // "") >= $r) | .ts ] | sort | .[0] // ""' \
-            "$EVENTS_DIR/$id.jsonl" 2>/dev/null) || ysince=""
+    # When the job last went ready: a resume stamps resumed_at; the supervisor's own continuation
+    # write does not, so its continuation_queued event is the other source. Unknown stays "": the
+    # derivation then claims no since/outlived time rather than borrowing an old timestamp.
+    if [ "$sv" != "null" ] && { [ "$state" = "ready" ] || [ "$state" = "queued" ]; }; then
+        rsince="$resumed"
+        if [ -f "${EVENTS_DIR:-/nonexistent}/$id.jsonl" ]; then
+            ctime=$(jq -rs '[ .[] | select(.kind == "continuation_queued") | .ts // empty ] | sort | .[-1] // ""' \
+                "$EVENTS_DIR/$id.jsonl" 2>/dev/null) || ctime=""
+            if [ -n "$ctime" ] && [[ "$ctime" > "$rsince" ]]; then rsince="$ctime"; fi
+        fi
+        if [ "$state" = "ready" ] && [ "$act" != "gating" ] && [ -n "$rsince" ] && [ -f "${EVENTS_DIR:-/nonexistent}/$id.jsonl" ]; then
+            ysince=$(jq -rs --arg r "$rsince" '
+                [ .[] | select(.kind == "quota_release_waiting_on_supervisor" and (.ts // "") >= $r) | .ts ] | sort | .[0] // ""' \
+                "$EVENTS_DIR/$id.jsonl" 2>/dev/null) || ysince=""
+        fi
     fi
 
     jq -c --argjson now "$now" --argjson sv "$sv" --argjson cur "$cur" --argjson drain "$drain" \
-        --arg ysince "$ysince" --argjson block "$block" --argjson warn "${MOTHER_SUPERVISOR_OUTLIVE_WARN_S:-600}" \
+        --arg ysince "$ysince" --arg rsince "$rsince" --argjson block "$block" --argjson warn "${MOTHER_SUPERVISOR_OUTLIVE_WARN_S:-600}" \
         "$_MOTHER_STATUS_LINE_JQ" "$job_file" 2>/dev/null \
-        || printf '%s\n' '{"phase":"waiting","reason":"next","text":"waiting: next to start","since":null,"supervisor_pid":null,"gate":null,"outlived_s":null}'
+        || printf '%s\n' "$_MOTHER_STATUS_FALLBACK"
 }
 
 mother_job_status_line() {

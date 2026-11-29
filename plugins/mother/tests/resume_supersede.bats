@@ -337,6 +337,42 @@ _rs_runs_rows() {
     [ "$(_rs_runs_rows "$id" succeeded)" -eq 0 ]
 }
 
+@test "HR-2 second half: after the old supervisor yields, the resumed run spawns, consumes the operator's answer and gates exactly once" {
+    local id="rs-e2e-3"
+    _rs_e2e_repo
+    _rs_e2e_job "$id"
+    # No PR in this fixture: a branch with commits is the deliverable.
+    local jf="$JOBS_DIR/$id.json"; jq '.no_pr = true' "$jf" > "$jf.tmp" && mv "$jf.tmp" "$jf"
+    _rs_e2e_worker "$id" cost_cap_held
+    # Invocation 2 (the resumed run) just pushes and ends; its prompt is recorded.
+    printf 'push\n' > "$MOTHER_ROOT/worker-script-2"
+    export MOCK_CLAUDE_SCRIPT_2="$MOTHER_ROOT/worker-script-2"
+
+    _rs_start_supervisor "$id"
+    _rs_wait 60 _rs_paused_by_worker "$id"
+    run mother resume "$id" --max-cost 5 "raise the cap and carry on"
+    [ "$status" -eq 0 ]
+    touch "$MOTHER_ROOT/release"
+    _rs_wait 60 _rs_supervisor_gone
+    [ "$(_rs_event_count "$id" supervisor_yielded)" -eq 1 ]
+    [ "$(_rs_event_count "$id" gates_started)" -eq 0 ]
+    [ "$(_rs_field "$id" '.state')" = "ready" ]
+
+    # The resumed run (what dispatch starts once the old supervisor is gone).
+    export MOCK_CLAUDE_STDIN_FILE="$MOTHER_ROOT/prompt-2"
+    run mother-run-job "$id"
+    [ "$status" -eq 0 ]
+
+    # It was handed the operator's answer, and the answer is consumed.
+    grep -q "raise the cap and carry on" "$MOTHER_ROOT/prompt-2"
+    [ "$(_rs_field "$id" '.pending_answer // "none"')" = "none" ]
+    # The gates ran once, for this run, and the job finished.
+    [ "$(_rs_event_count "$id" gates_started)" -eq 1 ]
+    [ "$(_rs_event_count "$id" gates_completed)" -eq 1 ]
+    [ "$(_rs_field "$id" '.state')" = "succeeded" ] || { echo "state=$(_rs_field "$id" '.state') reason=$(_rs_field "$id" '.failure_reason')"; return 1; }
+    [ "$(_rs_event_count "$id" supervisor_yielded)" -eq 1 ]
+}
+
 @test "a job that paused and was NOT resumed stays awaiting: paused usage row, no yield, no gates" {
     local id="rs-e2e-2"
     _rs_e2e_repo

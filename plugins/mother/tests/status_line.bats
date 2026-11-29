@@ -211,10 +211,12 @@ _write_drain() { jq -nc --arg s "${1:-2026-11-28T20:00:00Z}" --arg r "${2:-upgra
 }
 
 @test "reason worker: a plainly running job says worker, its attempt kind and how long" {
+    _fake_supervisor w-1
     make_job w-1 running ".started_at = \"$(_ago 7500)\""
     [ "$(_reason w-1)" = "worker" ]
     [ "$(_phase w-1)" = "running" ]
     [ "$(_text w-1)" = "running: worker (first attempt), 2 h 5 min" ]
+    _fake_supervisor w-2
     make_job w-2 running ".activity = \"cody_rework\" | .started_at = \"$(_ago 120)\""
     [[ "$(_text w-2)" == "running: worker (cody_rework), 2 min" ]]
 }
@@ -649,4 +651,95 @@ _limiter_state_uncalibrated() {
     MOTHER_STATUS_LINES_INTERVAL=3600 mother-runner --status-lines-tick 3>&-
     [ "$(jq -r '.jobs["sl-int2"] // "absent"' "$RUNNER_DIR/status-lines.json")" = "absent" ]
     [ "$(jq -r '.updated_at' "$RUNNER_DIR/status-lines.json")" = "$first" ]
+}
+
+
+# ===========================================================================
+# Perri round 1: truthfulness edges, timestamps, the terminal fast path
+# ===========================================================================
+
+@test "a running job with no known supervisor says it is starting, not that a worker is running" {
+    make_job st-1 running ".started_at = \"$(_ago 30)\""
+    [ "$(_text st-1)" = "running: starting" ]
+    [ "$(_reason st-1)" = "worker" ]
+    _fake_supervisor st-1
+    [[ "$(_text st-1)" == "running: worker (first attempt)"* ]]
+}
+
+@test "the status object carries the state it was derived for" {
+    make_job sk-1 running ".started_at = \"$(_ago 30)\""
+    [ "$(_sj sk-1 | jq -r '.state')" = "running" ]
+    make_job sk-2 succeeded
+    [ "$(_sj sk-2 | jq -r '.state')" = "succeeded" ]
+    make_job sk-3 ready
+    [ "$(_sj sk-3 | jq -r '.state')" = "ready" ]
+}
+
+@test "ready by the supervisor's own continuation write: since is the continuation_queued time, not an old resumed_at or created_at" {
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=600
+    _fake_supervisor cn-1
+    make_job cn-1 ready '.resumed_at = "2026-09-01T10:00:00Z" | .created_at = "2026-08-01T10:00:00Z" | .activity = "continuation"'
+    echo "{\"ts\":\"$(_ago 30)\",\"kind\":\"continuation_queued\",\"job_id\":\"cn-1\"}" > "$EVENTS_DIR/cn-1.jsonl"
+    run _sj cn-1
+    [ "$(jq -r '.reason' <<<"$output")" = "supervisor_wait" ]
+    jq -e '(.outlived_s | type) == "number" and .outlived_s >= 29 and .outlived_s < 120' <<<"$output" >/dev/null
+    [[ "$(jq -r '.text' <<<"$output")" != *"outlived"* ]]
+    [ "$(jq -r '.since' <<<"$output")" != "2026-09-01T10:00:00Z" ]
+    # ... and it does become a warning once the continuation has really waited that long.
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=60
+    echo "{\"ts\":\"$(_ago 1200)\",\"kind\":\"continuation_queued\",\"job_id\":\"cn-1\"}" > "$EVENTS_DIR/cn-1.jsonl"
+    [[ "$(_text cn-1)" == *"outlived the job's ready state by 20 min"* ]]
+}
+
+@test "ready with a live supervisor and no known time of the transition: no since, no outlived_s, no warning" {
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=1
+    _fake_supervisor cn-2
+    make_job cn-2 ready '.created_at = "2026-08-01T10:00:00Z" | del(.resumed_at)'
+    run _sj cn-2
+    [ "$(jq -r '.since' <<<"$output")" = "null" ]
+    [ "$(jq -r '.outlived_s' <<<"$output")" = "null" ]
+    [[ "$(jq -r '.text' <<<"$output")" != *"outlived"* ]]
+    [ "$(jq -r '.reason' <<<"$output")" = "supervisor_wait" ]
+}
+
+@test "ysince: with no resumed_at an old quota_release_waiting_on_supervisor event is not matched" {
+    _fake_supervisor ys-1
+    make_job ys-1 ready 'del(.resumed_at)'
+    echo '{"ts":"2026-01-01T00:00:00Z","kind":"quota_release_waiting_on_supervisor","job_id":"ys-1"}' > "$EVENTS_DIR/ys-1.jsonl"
+    [ "$(_sj ys-1 | jq -r '.since')" = "null" ]
+    [[ "$(_text ys-1)" != *"since 00:00 UTC"* ]]
+}
+
+@test "terminal fast path: with the supervisor index loaded a quiet terminal job prints just its state, and a terminal job with a live supervisor still gets the full text" {
+    export MOTHER_SUPERVISOR_OUTLIVE_WARN_S=60
+    make_job tf-1 succeeded
+    make_job tf-2 succeeded ".finished_at = \"$(_ago 1200)\""
+    _fake_supervisor tf-2
+    run bash -c "set -u; source '$_LIB_DIR/state.sh'; source '$_LIB_DIR/status_line.sh'; mother_supervisor_index_load
+        mother_job_status_json '$JOBS_DIR/tf-1.json'; mother_job_status_json '$JOBS_DIR/tf-2.json'"
+    [ "$status" -eq 0 ]
+    [ "$(sed -n 1p <<<"$output" | jq -r '.text')" = "succeeded" ]
+    [ "$(sed -n 1p <<<"$output" | jq -r '.phase')" = "done" ]
+    [[ "$(sed -n 2p <<<"$output" | jq -r '.text')" == *"supervisor pid $SPID still alive"* ]]
+}
+
+@test "terminal fast path: a quiet terminal job never runs the derivation program" {
+    make_job tf-3 failed
+    local real_jq; real_jq=$(command -v jq)
+    cat > "$_MOCK_BIN/jq" <<JQ
+#!/usr/bin/env bash
+case "\$*" in *res\(*) echo DERIVATION-RAN >> "$MOTHER_ROOT/derivation.log" ;; esac
+exec "$real_jq" "\$@"
+JQ
+    chmod +x "$_MOCK_BIN/jq"
+    run bash -c "set -u; source '$_LIB_DIR/state.sh'; source '$_LIB_DIR/status_line.sh'; mother_supervisor_index_load; mother_job_status_json '$JOBS_DIR/tf-3.json'"
+    rm -f "$_MOCK_BIN/jq"
+    [ "$(jq -r '.text' <<<"$output")" = "failed" ]
+    [ ! -e "$MOTHER_ROOT/derivation.log" ]
+}
+
+@test "status-lines tick: each published object says which state it was derived for" {
+    make_job sl-1 running ".started_at = \"$(_ago 30)\""
+    MOTHER_STATUS_LINES_INTERVAL=0 mother-runner --status-lines-tick 3>&-
+    [ "$(jq -r '.jobs["sl-1"].state' "$RUNNER_DIR/status-lines.json")" = "running" ]
 }

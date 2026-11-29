@@ -1103,10 +1103,11 @@ cmd_list() {
     ')
 
     local pmap; pmap=$(_progress_map)
-    # The limiter block (concurrency numbers for the status line) is only needed when some job is
-    # waiting to start; compute it once per invocation, never per job.
+    type mother_supervisor_index_load >/dev/null 2>&1 && mother_supervisor_index_load
+    # The limiter block (concurrency numbers for the status line) is only used by a ready/queued job
+    # the limiter is holding (its wait marker says so); compute it once per invocation, only then.
     local _lblock="null"
-    if [ "$(echo "$rows" | jq '[.[] | select(.state == "ready" or .state == "queued")] | length')" != "0" ]; then
+    if [ "$(echo "$rows" | jq '[.[] | select((.state == "ready" or .state == "queued") and (((.limiter.wait.code // "") == "concurrency_full") or ((.limiter.wait.source // "") == "limiter")))] | length')" != "0" ]; then
         _lblock=$(_limiter_block_json)
     fi
 
@@ -1116,11 +1117,11 @@ cmd_list() {
         # plain "what is this job doing" line, see lib/status_line.sh) and, for
         # pipeline jobs and jobs with a review wave (HC-14), `cycles`.
         echo "$rows" | jq -c '.[]' | while IFS= read -r job_json; do
-            local kind job_id reasons cycles sfacts
-            kind=$(printf '%s' "$job_json" | jq -r '.kind // ""' 2>/dev/null) || kind=""
-            job_id=$(printf '%s' "$job_json" | jq -r '.id' 2>/dev/null) || job_id=""
+            local kind job_id jstate reasons cycles sfacts
+            { read -r kind; read -r job_id; read -r jstate; } < <(printf '%s' "$job_json" | jq -r '(.kind // ""), (.id // ""), (.state // "")' 2>/dev/null)
             reasons=$(mother_attention_reasons_json "${job_id:-}")
-            sfacts=$(mother_job_status_json "$(_job_path "${job_id:-}")" "$_lblock")
+            sfacts=$(mother_status_json_for_done "${job_id:-}" "${jstate:-}" 2>/dev/null) \
+                || sfacts=$(mother_job_status_json "$(_job_path "${job_id:-}")" "$_lblock")
             job_json=$(printf '%s' "$job_json" | jq -c --argjson r "${reasons:-[]}" --argjson f "${sfacts:-null}" \
                 '. + {attention_reasons: $r, status_line: ($f.text // null), status_facts: $f}')
             if [ "${kind:-}" = "pipeline" ]; then
@@ -1173,8 +1174,12 @@ cmd_list() {
                 # The one plain status line (lib/status_line.sh): derived from live facts, not
                 # only the last-written limiter.wait marker.
                 local sphase sreason stext status_display=""
-                IFS="$_us" read -r sphase sreason stext < <(mother_job_status_json "$(_job_path "$id")" "$_lblock" \
-                    | jq -r --arg us "$_us" '[.phase, .reason, .text] | map(. // "") | join($us)')
+                if mother_status_json_for_done "$id" "$st" >/dev/null 2>&1; then
+                    sphase=done; sreason=done; stext="$st"
+                else
+                    IFS="$_us" read -r sphase sreason stext < <(mother_job_status_json "$(_job_path "$id")" "$_lblock" \
+                        | jq -r --arg us "$_us" '[.phase, .reason, .text] | map(. // "") | join($us)')
+                fi
                 if [ "$sphase" != "done" ] || [[ "$stext" == *"supervisor pid"* ]]; then status_display="$stext"; fi
                 cost_display="-"
                 if [ -n "$max_cost" ]; then
@@ -4293,6 +4298,15 @@ cmd_resume() {
         [ -z "$option" ] || _die "resume: --skip-gates applies to a plain resume, not --option $option"
         [ "$(jq -r '.crew.gates.mode // "observe"' "$(_job_path "$id")" 2>/dev/null)" != "enforce" ] \
             || _die "resume: --skip-gates is refused: this repo enforces its gates (crew.gates.mode: enforce); use the gate_hold override_open option instead"
+        # A worker-path job runs on a mirror: a worker cannot clear the one-shot flag (the replay refuses
+        # skip_gates_once from a worker, by design: otherwise an agent could set it for itself), so the flag
+        # would stay on the coordinator and skip the gates of every later run. Refuse rather than risk that.
+        local _via _dm
+        _via=$(jq -r '.dispatch_via // empty' "$(_job_path "$id")" 2>/dev/null)
+        _dm=$(_effective_dispatch_mode | jq -r '.value // "legacy"' 2>/dev/null)
+        if [ "$_via" = "worker" ] || { [ "$_via" != "legacy" ] && [ "$_dm" = "worker" ]; }; then
+            _die "resume: --skip-gates is not supported for worker-path jobs (dispatch via the cluster worker); the one-shot flag could not be cleared by the worker and would skip every later run's gates"
+        fi
     fi
 
     # Structured decision (see lib/decision.sh). Validate before anything is
@@ -4376,11 +4390,6 @@ cmd_resume() {
         fi
     fi
 
-    if [ "$skip_gates" -eq 1 ]; then
-        _with_lock "$job_file" mother_job_update "$id" '.skip_gates_once = {by: "owner", at: $ts}' --arg ts "$(_iso_now)" \
-            || _die "resume: could not record --skip-gates"
-    fi
-
     if [ "$max_cost_given" -eq 1 ]; then
         local old_max_cost; old_max_cost=$(jq -r '.max_cost_usd // "none"' "$job_file" 2>/dev/null)
         _with_lock "$job_file" mother_job_update "$id" '.max_cost_usd = $m' --argjson m "$new_max_cost_json" \
@@ -4417,11 +4426,12 @@ cmd_resume() {
         | .auto_retry_count = 0
         | .not_before = null | .backoff_count = null | .backoff_first_at = null
         | (if (.limiter|type) == "object" then .limiter |= del(.wait) else . end)
+        | (if $skip == "1" then .skip_gates_once = {by: "owner", at: $ts} else . end)
         | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "unpushed_commit")) then .needs_attention = null else . end)
         | .state = "ready"
         | '"$(_decision_resume_jq "$decision_kind")"'
         | '"$MOTHER_DECISION_RESOLVE_JQ"
-    _job_locked "$id" _resume_write_locked "$id" "$resume_jq" "$answer" "$option" "$source" "$session" "$agent" \
+    _job_locked "$id" _resume_write_locked "$id" "$resume_jq" "$answer" "$option" "$source" "$session" "$agent" "$skip_gates" \
         || _die "resume: jq update failed"
     if [ -n "$option" ]; then
         _append_event "$id" "decision_resolved" "$(jq -nc --arg d "$(jq -r '.decision.id' "$job_file")" --arg o "$option" --arg s "$source" '{decision_id: $d, option: $o, source: $s}')"
@@ -4437,13 +4447,14 @@ cmd_resume() {
 }
 
 # _resume_write_locked <id> <jq> <answer> <option> <source> <session> <agent>: the single atomic write of
-# cmd_resume; runs under the job lock.
+# cmd_resume; runs under the job lock. <skip> is "1" when --skip-gates was given: the one-shot flag is set in
+# this same write, so a failed resume never leaves it behind.
 _resume_write_locked() {
-    local id="$1" resume_jq="$2" answer="$3" option="$4" source="$5" session="$6" agent="$7"
+    local id="$1" resume_jq="$2" answer="$3" option="$4" source="$5" session="$6" agent="$7" skip="${8:-0}"
     local job_file merged
     job_file=$(_job_path "$id")
     merged=$(jq --arg a "$answer" --arg ts "$(_iso_now)" \
-        --arg opt "$option" --arg src "$source" --arg sess "$session" --arg agent "$agent" \
+        --arg opt "$option" --arg src "$source" --arg sess "$session" --arg agent "$agent" --arg skip "$skip" \
         "$resume_jq" "$job_file") || return 1
     _atomic_write "$job_file" "$merged"
 }

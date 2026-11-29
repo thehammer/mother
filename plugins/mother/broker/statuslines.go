@@ -76,10 +76,20 @@ func (c *statusLineCache) addStatus(m map[string]json.RawMessage, id string) {
 	if !ok {
 		return
 	}
-	m["status_facts"] = raw
 	var f struct {
-		Text *string `json:"text"`
+		Text  *string `json:"text"`
+		State *string `json:"state"`
 	}
+	// The file is refreshed every few seconds; a record whose state has moved on since the line was
+	// derived (running -> succeeded, say) must not show the old line. A line without a `state` (an
+	// older runner wrote it) is kept as before.
+	if json.Unmarshal(raw, &f) == nil && f.State != nil {
+		var cur string
+		if b, ok := m["state"]; ok && json.Unmarshal(b, &cur) == nil && cur != *f.State {
+			return
+		}
+	}
+	m["status_facts"] = raw
 	if json.Unmarshal(raw, &f) == nil && f.Text != nil {
 		if b, err := json.Marshal(*f.Text); err == nil {
 			m["status_line"] = b

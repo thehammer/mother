@@ -247,3 +247,50 @@ _sg_assert_untouched() {   # <id> — still awaiting, no flag, no answer recorde
     [ "$(_sg_events sg-e2 gates_started)" = "0" ]
     [ "$(_sg_field sg-e2 '.skip_gates_once != null')" = "true" ]
 }
+
+# ---------------------------------------------------------------------------
+# worker-path jobs and failed writes
+
+@test "skip-gates is refused for a worker-path job (a worker could not clear the one-shot flag)" {
+    _sg_job sg-f1 "$(_sg_crew observe)"
+    local f="$JOBS_DIR/sg-f1.json"
+    jq '.dispatch_via = "worker"' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+    _sg_owner_resume sg-f1 --skip-gates
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"not supported for worker-path jobs"* ]]
+    _sg_assert_untouched sg-f1
+    # A plain resume of the same job is fine.
+    _sg_owner_resume sg-f1
+    [ "$status" -eq 0 ]
+}
+
+@test "skip-gates is refused when the dispatch mode is worker, unless the job opts out with dispatch_via legacy" {
+    _sg_job sg-f2 "$(_sg_crew observe)"
+    run env MOTHER_TEST_FORCE_TTY=1 MOTHER_DISPATCH_MODE=worker mother resume sg-f2 --skip-gates "go on"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"worker-path"* ]]
+    _sg_assert_untouched sg-f2
+    local f="$JOBS_DIR/sg-f2.json"
+    jq '.dispatch_via = "legacy"' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+    run env MOTHER_TEST_FORCE_TTY=1 MOTHER_DISPATCH_MODE=worker mother resume sg-f2 --skip-gates "go on"
+    [ "$status" -eq 0 ]
+    [ "$(_sg_field sg-f2 '.skip_gates_once != null')" = "true" ]
+}
+
+@test "when the resume write fails the flag is not left behind (one atomic write)" {
+    _sg_job sg-g1 "$(_sg_crew observe)"
+    # Fail only the jq program that builds the resume document (it is the one that bumps resume_count).
+    local real_jq; real_jq=$(command -v jq)
+    cat > "$_MOCK_BIN/jq" <<JQ
+#!/usr/bin/env bash
+case "\$*" in *resume_count*) exit 5 ;; esac
+exec "$real_jq" "\$@"
+JQ
+    chmod +x "$_MOCK_BIN/jq"
+    _sg_owner_resume sg-g1 --skip-gates --max-cost 50
+    rm -f "$_MOCK_BIN/jq"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"resume: jq update failed"* ]]
+    [ "$(_sg_field sg-g1 '.state')" = "awaiting" ]
+    [ "$(_sg_field sg-g1 '.skip_gates_once // "none"')" = "none" ]
+}
