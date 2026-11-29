@@ -309,7 +309,12 @@ _write_drain() { jq -nc --arg s "${1:-2026-11-28T20:00:00Z}" --arg r "${2:-upgra
 @test "a supervisor entry whose pid is dead, or that names another job, is not a supervisor" {
     "$_SUP_DIR/mother-run-job" >/dev/null 2>&1 3>&- &
     local dead=$!
-    kill "$dead"; wait "$dead" 2>/dev/null || true
+    echo "$dead" >> "$SLEEPPIDS"
+    # Kill only once the stand-in is really running (a signal that lands before exec is lost), with
+    # SIGKILL, and never wait unbounded: teardown reaps the pid if anything goes wrong.
+    _wait_until 5 _is_supervisor "$dead"
+    kill -9 "$dead" 2>/dev/null || true
+    wait "$dead" 2>/dev/null || true   # safe: SIGKILL of a running process cannot be ignored
     mkdir -p "$RUNNER_DIR/children"
     jq -nc --argjson p "$dead" '{pid:$p, job_id:"ds-1", started_at:"2026-09-01T00:00:00Z"}' > "$RUNNER_DIR/children/$dead.json"
     make_job ds-1 ready
