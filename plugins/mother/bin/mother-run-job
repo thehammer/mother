@@ -1038,6 +1038,19 @@ _run_gates_observe() {
     return 0
 }
 
+# _gates_skip_once — `mother resume --skip-gates` (owner-only, never for enforced gates) left
+# `.skip_gates_once` on the job: this run does not gate. One-shot: consumed only by a run that
+# would otherwise have gated, so the next run gates as usual.
+_gates_skip_once() {
+    jq -e '.skip_gates_once != null' "$job_file" >/dev/null 2>&1 || return 1
+    [ "${MOTHER_GATES_ENABLED:-1}" != "0" ] || return 1
+    jq -e '((.crew.gates.checks // []) | length > 0) and (.crew.gates.mode != "enforce")' "$job_file" >/dev/null 2>&1 || return 1
+    _run_heading_for_success || return 1
+    _job_update '.skip_gates_once = null' 2>/dev/null || true
+    _append_event "gates_skipped" '{"reason":"operator"}' 2>/dev/null || true
+    return 0
+}
+
 # Outcome of the last _run_gates: skipped (no gates ran), presented (passed,
 # incomplete or observe: the PR may be presented), held (gate_hold) or stopped
 # (cancel, pause, a newer supervisor, a fix run that did not finish).
@@ -1048,6 +1061,7 @@ _pr_ready_reason=""
 # _run_gates — the post-run gate step: enforce loop or observe pass.
 _run_gates() {
     _gates_outcome=skipped
+    _gates_skip_once && return 0
     _gates_applicable || return 0
     if _gates_enforced; then
         _run_gates_enforce

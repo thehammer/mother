@@ -29,7 +29,7 @@ _MOTHER_SELF="$(cd "$(dirname "$_MOTHER_RAW")" && pwd -P)"
 #   mother preview up|wait|info|verify|call|fake|down
 #   mother gates run|check
 #   mother doctor
-#   mother resume <id> "<answer>" | --from-file <path> | -  [--option <id>] [--source <s>] [--session <id>] [--agent <name>]
+#   mother resume <id> "<answer>" | --from-file <path> | -  [--option <id>] [--max-cost <usd>|none] [--skip-gates] [--source <s>] [--session <id>] [--agent <name>]
 #   mother events [--since-cursor <session-id>] [--since <iso-ts>]
 #   mother drafts list|show <id>|rm <id>
 #   mother run [--once]
@@ -4250,7 +4250,7 @@ cmd_resume() {
     [ -z "${MOTHER_JOB_ID:-}" ] \
         || _die "resume: refused — called from inside Mother job $MOTHER_JOB_ID; only the operator (or an agent session acting for them) can answer"
 
-    local id="" answer="" from_file="" from_stdin=0 max_cost_arg="" max_cost_given=0
+    local id="" answer="" from_file="" from_stdin=0 max_cost_arg="" max_cost_given=0 skip_gates=0
     local option="" source="cli" session="${CLAUDE_SESSION_ID:-${MOTHER_ORIGIN_SESSION:-}}" agent="${CLAUDE_AGENT_NAME:-}"
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -4266,6 +4266,7 @@ cmd_resume() {
             --from-file=*) from_file="${1#*=}"; shift ;;
             --max-cost)    max_cost_arg="$2"; max_cost_given=1; shift 2 ;;
             --max-cost=*)  max_cost_arg="${1#*=}"; max_cost_given=1; shift ;;
+            --skip-gates)  skip_gates=1; shift ;;
             -)             from_stdin=1; shift ;;
             --) shift; break ;;
             -*) _die "unknown flag for resume: $1" ;;
@@ -4282,6 +4283,17 @@ cmd_resume() {
         nostromo_app|cli|broker_client) ;;
         *) _die "resume: --source must be nostromo_app, cli or broker_client (got: $source)" ;;
     esac
+    # --skip-gates: the resumed run does not run the quality gates once (the previous run already did, or
+    # the operator knows better). Owner-only like raising priority; never for an enforced repo, where the
+    # gates decide whether the PR is presented (use the gate_hold override_open option for that).
+    if [ "$skip_gates" -eq 1 ]; then
+        if _owner_only_refusal; then
+            _die "resume: --skip-gates is refused ($_OWNER_ONLY_WHY): only the owner, at a terminal, can skip the gates"
+        fi
+        [ -z "$option" ] || _die "resume: --skip-gates applies to a plain resume, not --option $option"
+        [ "$(jq -r '.crew.gates.mode // "observe"' "$(_job_path "$id")" 2>/dev/null)" != "enforce" ] \
+            || _die "resume: --skip-gates is refused: this repo enforces its gates (crew.gates.mode: enforce); use the gate_hold override_open option instead"
+    fi
 
     # Structured decision (see lib/decision.sh). Validate before anything is
     # written so a refused answer leaves the job file and event log untouched.
@@ -4362,6 +4374,11 @@ cmd_resume() {
             awk -v v="$max_cost_arg" -v cur="$cur_actual_cost" 'BEGIN { exit !(v > cur) }' \
                 || _die "resume: --max-cost ($max_cost_arg) must be greater than the current spend (\$${cur_actual_cost})"
         fi
+    fi
+
+    if [ "$skip_gates" -eq 1 ]; then
+        _with_lock "$job_file" mother_job_update "$id" '.skip_gates_once = {by: "owner", at: $ts}' --arg ts "$(_iso_now)" \
+            || _die "resume: could not record --skip-gates"
     fi
 
     if [ "$max_cost_given" -eq 1 ]; then
