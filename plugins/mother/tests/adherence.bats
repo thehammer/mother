@@ -622,3 +622,34 @@ GH
     [ "$output" = "cody_rework" ]
     assert_event_kind "job-loop-open" "adherence_rework_kicked"
 }
+
+# A hung `gh` (network stall, auth prompt) must not freeze the single-threaded
+# tick loop: the PR-state and head-SHA lookups are bounded and fail open.
+@test "adherence loop: hanging gh pr view is bounded by MOTHER_GH_TIMEOUT and fails open" {
+    _make_succeeded_job "job-gh-hang"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_GH_TIMEOUT=1
+
+    cat > "$_MOCK_BIN/gh" <<'GH'
+#!/usr/bin/env bash
+# Hang only the runner's own bounded lookups (--json state/headRefOid); the
+# reviewer's unbounded `gh pr view --comments` in bin/mother is out of scope.
+if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" != "" ] && [ "$4" = "--json" ]; then
+    exec sleep 30
+fi
+exit 0
+GH
+    chmod +x "$_MOCK_BIN/gh"
+
+    local start=$SECONDS
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    # Two bounded lookups at 1s each; well under the 30s hang.
+    [ $((SECONDS - start)) -lt 20 ]
+
+    # Fails open: review ran, sha recorded as unknown.
+    run jq -r '.adherence_reviewed_sha' "$JOBS_DIR/job-gh-hang.json"
+    [ "$output" = "unknown" ]
+    run jq -r '.adherence_pending' "$JOBS_DIR/job-gh-hang.json"
+    [ "$output" = "false" ]
+}

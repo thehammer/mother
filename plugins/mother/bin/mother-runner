@@ -2405,6 +2405,19 @@ _auto_escalate_failed() {
 
 _ADHERENCE_LOCK="$RUNNER_DIR/adherence-review.lockdir"
 
+# _gh_pr_field <pr_url> <json_field> — echoes the field's value (whitespace-trimmed),
+# or nothing on any gh error, timeout (MOTHER_GH_TIMEOUT, default 10s) or mktemp
+# failure. Always returns 0. A hung gh must never stall the single-threaded tick loop.
+_gh_pr_field() {
+    local url="$1" field="$2" out val=""
+    out=$(mktemp "${TMPDIR:-/tmp}/mother-ghpr.XXXXXX") || return 0
+    if _bounded_run "${MOTHER_GH_TIMEOUT:-10}" "$out" gh pr view "$url" --json "$field" -q ".$field"; then
+        val=$(tr -d '[:space:]' < "$out")
+    fi
+    rm -f "$out"
+    printf '%s' "$val"
+}
+
 # _adherence_wave_owned <job-file> — true while the job's review wave is
 # running, or after its findings were overridden by the operator. A wave that
 # shipped needs no exception: it passed adherence on the head it presented,
@@ -2485,8 +2498,7 @@ _run_adherence_pending() {
             adherence_pr_url=$(jq -r '.pr_url // empty' "$f" 2>/dev/null) || adherence_pr_url=""
             adherence_pr_state=""
             if [ -n "$adherence_pr_url" ] && command -v gh >/dev/null 2>&1; then
-                adherence_pr_state=$(gh pr view "$adherence_pr_url" --json state -q .state 2>/dev/null) \
-                    || adherence_pr_state=""
+                adherence_pr_state=$(_gh_pr_field "$adherence_pr_url" state)
             fi
             if [ "$adherence_pr_state" = "MERGED" ]; then
                 _log "pipeline: $id: PR already merged ($adherence_pr_url) — skipping adherence review, not re-queuing rework onto a dead branch"
@@ -2514,7 +2526,7 @@ _run_adherence_pending() {
             local head_sha reviewed_sha sha_runs adherence_status_now
             head_sha=""
             if [ -n "$adherence_pr_url" ] && command -v gh >/dev/null 2>&1; then
-                head_sha=$(gh pr view "$adherence_pr_url" --json headRefOid -q .headRefOid 2>/dev/null) || head_sha=""
+                head_sha=$(_gh_pr_field "$adherence_pr_url" headRefOid)
             fi
             [ -n "$head_sha" ] || head_sha="unknown"
             reviewed_sha=$(jq -r '.adherence_reviewed_sha // ""' "$f" 2>/dev/null)
@@ -2804,10 +2816,9 @@ _run_pipeline_review() {
                     local adv_body
                     adv_body=$(printf '%s' "$advisories" \
                         | jq -r '.[] | "- [\(.severity)] \(.summary)"' 2>/dev/null) || adv_body=""
-                    gh pr comment "$pr_url" \
+                    _bounded_run "${MOTHER_GH_TIMEOUT:-10}" - gh pr comment "$pr_url" \
                         --body "$(printf '## Pipeline Advisory Findings\n\n%s' "$adv_body")" \
-                        2>/dev/null \
-                        || _log "pipeline: $id: advisory PR comment failed (best-effort, ignored)"
+                        || _log "pipeline: $id: advisory PR comment failed or timed out (best-effort, ignored)"
                 fi
             fi
             ;;
@@ -2828,8 +2839,7 @@ _run_pipeline_review() {
             pr_url_check=$(jq -r '.pr_url // empty' "$jf" 2>/dev/null) || pr_url_check=""
             pr_state=""
             if [ -n "$pr_url_check" ] && command -v gh >/dev/null 2>&1; then
-                pr_state=$(gh pr view "$pr_url_check" --json state -q .state 2>/dev/null) \
-                    || pr_state=""
+                pr_state=$(_gh_pr_field "$pr_url_check" state)
             fi
             if [ "$pr_state" = "MERGED" ]; then
                 _log "pipeline: $id: PR already merged ($pr_url_check) — not continuing cycle, blocking for human"
