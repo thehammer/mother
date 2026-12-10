@@ -63,6 +63,11 @@ fi
 events=$("$mother_cli" events --since-cursor "$session_id" 2>/dev/null)
 [ -z "$events" ] && exit 0
 
+# Inside a Nostromo-managed session, Nostromo's own notice engine delivers
+# targeted job notices directly to the queuing focus. The cursor has already
+# advanced above, so emit nothing: the hook output would only be noise.
+[ -n "${NOSTROMO_PTY_ID:-}" ] && exit 0
+
 # Hook-side age floor (defence in depth). Even if resolution above falls
 # through to a stale CLI without the cursor fixes, a banner must never announce
 # a months-old event as news: drop anything older than
@@ -78,16 +83,6 @@ if [ "$max_age_hours" -gt 0 ]; then
             (try (.ts | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null) as $t
             | $t != null and ($t >= (now - ($max * 3600)))
         ))' 2>/dev/null)
-    [ -z "$events" ] && exit 0
-fi
-
-# Nostromo notifies the focus that queued a job directly, so inside a focus
-# (NOSTROMO_FOCUS_TAG set) drop that focus's own jobs: no double-telling.
-# Events without origin_focus, and every event when the variable is unset or
-# empty, are kept.
-if [ -n "${NOSTROMO_FOCUS_TAG:-}" ]; then
-    events=$(printf '%s' "$events" | jq -c --arg f "$NOSTROMO_FOCUS_TAG" \
-        'map(select((.origin_focus // "") != $f))' 2>/dev/null)
     [ -z "$events" ] && exit 0
 fi
 
