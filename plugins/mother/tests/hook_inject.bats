@@ -373,3 +373,15 @@ _run_hook_focus() {
     [ "$status" -eq 0 ]
     [ -z "$output" ]
 }
+
+@test "hook is silent and advances the cursor when NOSTROMO_PTY_ID is set" {
+    _seed_focus_jobs
+    _run_hook_focus jf2 jnone
+    NOSTROMO_PTY_ID=test-pty run bash -c "printf '%s' '{\"session_id\":\"sess-focus\"}' | '$HOOK'"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    # cursor advanced: without the PTY id, the same events are no longer new
+    run bash -c "printf '%s' '{\"session_id\":\"sess-focus\"}' | '$HOOK'"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+}

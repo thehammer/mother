@@ -63,6 +63,11 @@ fi
 events=$("$mother_cli" events --since-cursor "$session_id" 2>/dev/null)
 [ -z "$events" ] && exit 0
 
+# Inside a Nostromo-managed session, Nostromo's own notice engine delivers
+# targeted job notices directly to the queuing focus. The cursor has already
+# advanced above, so emit nothing: the hook output would only be noise.
+[ -n "${NOSTROMO_PTY_ID:-}" ] && exit 0
+
 # Hook-side age floor (defence in depth). Even if resolution above falls
 # through to a stale CLI without the cursor fixes, a banner must never announce
 # a months-old event as news: drop anything older than
