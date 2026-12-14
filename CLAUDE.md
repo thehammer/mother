@@ -328,6 +328,12 @@ the bats result: with no args both halves run and the script prints `go: PASS|FA
   is everything else (the Linux shards). Tag as a last resort: first make the test or shim portable (GNU `stat -c`
   before BSD `stat -f`, `date -d @N` fallback for `date -r N`, no >128 KB single argv element). On GNU `stat -f` is
   filesystem status and prints junk with exit 0, so try the GNU form first. Worker-mode files run on Linux too.
+- **Full suite on macOS (nightly, not required).** `.github/workflows/macos-full.yml` runs `run-tests.sh` with no args
+  (Go natively plus every bats file, tagged or not) in one `macos-15` job, nightly at 09:17 UTC and on
+  `workflow_dispatch`; never on `pull_request`, not in `ci-ok`. It exists because the PR path no longer exercises
+  `peer_darwin.go`, `lib/notify.sh`, `launchctl` or the BSD `date` branches. A failure on `main` opens or comments on one
+  issue labelled `ci-macos` (the `report` job, the only `issues: write` in the repo). By hand:
+  `gh workflow run macos-full.yml --ref <branch>`, then `gh run watch`.
 - **Sharding:** CI runs `SHARDS` (workflow env, currently 8) Linux `bats` shards. `scripts/test-shards.sh` assigns each
   untagged top-level `tests/*.bats` file to a shard by greedy longest-processing-time over `tests/shard-weights.tsv`
   (per-file seconds); a file with no weight gets the median, so new test files are picked up automatically. The

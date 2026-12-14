@@ -11,6 +11,9 @@
 #              worker. It passes on Linux, so it runs there                                       (ubuntu)
 #   ci-ok      the ONE required check: green only if all of the above are green                  (ubuntu)
 #
+# Not here: the WHOLE suite on macOS runs nightly and on demand in macos-full.yml (not required, never on PRs;
+# failure on main opens/updates an issue labelled `ci-macos`). By hand: `gh workflow run macos-full.yml --ref <branch>`.
+#
 # Design notes (see CLAUDE.md "Tests"):
 # - The suite is portable, with a handful of exceptions. A test file that genuinely needs macOS (launchd,
 #   plutil/PlistBuddy, osascript, ...) carries a `# requires: macos - <reason>` line in its first 10 lines;
