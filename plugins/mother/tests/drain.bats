@@ -159,7 +159,7 @@ _attn_count() { _m status --format json | jq '[.needs_attention[] | select(.kind
     _m drain --reason "disk swap"
     local f="$RUNNER_DIR/drain.json"
     [ -f "$f" ]
-    [ "$(stat -f %Lp "$f" 2>/dev/null || stat -c %a "$f")" = "600" ]
+    [ "$(stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f")" = "600" ]
     [ -n "$(jq -r '.since // empty' "$f")" ]
     [ -n "$(jq -r '.by // empty' "$f")" ]
     [ "$(jq -r '.reason' "$f")" = "disk swap" ]

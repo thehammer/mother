@@ -378,11 +378,11 @@ _gc_purge_mode() {
     esac
 }
 
-# _gc_mtime <path> — mtime in epoch seconds of the path itself (BSD, then GNU
+# _gc_mtime <path> — mtime in epoch seconds of the path itself (GNU, then BSD
 # stat); nothing when it can't be read.
 _gc_mtime() {
     local m
-    m=$(stat -f %m "$1" 2>/dev/null) || m=$(stat -c %Y "$1" 2>/dev/null) || m=""
+    m=$(stat -c %Y "$1" 2>/dev/null) || m=$(stat -f %m "$1" 2>/dev/null) || m=""
     case "$m" in ''|*[!0-9]*) return 0 ;; esac
     echo "$m"
 }

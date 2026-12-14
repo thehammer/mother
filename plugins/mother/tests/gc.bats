@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# requires: macos - Xcode DerivedData GC reads info.plist via PlistBuddy/plutil (macOS-only tools)
 # gc.bats — `mother gc [--dry-run]`, the machine-hygiene sweep.
 #
 # Reclaims disk that nothing else cleans, without ever guessing:

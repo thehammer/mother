@@ -89,7 +89,7 @@ _event_detail() {
 }
 
 _file_size() {
-    stat -f %z "$1" 2>/dev/null || stat -c %s "$1" 2>/dev/null || echo 0
+    stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || echo 0
 }
 
 # ---------------------------------------------------------------------------
@@ -485,7 +485,7 @@ echo "second_exit_code=$exit_code"
 _spawn_and_wait resume "'"$RS_PROMPT"'"
 echo "offset1=$log_offset_at_spawn"
 sleep 1
-echo "size_after_first=$(stat -f %z "$log_path" 2>/dev/null || stat -c %s "$log_path")"
+echo "size_after_first=$(stat -c %s "$log_path" 2>/dev/null || stat -f %z "$log_path")"
 _spawn_and_wait resume "'"$RS_PROMPT"'"
 echo "offset2=$log_offset_at_spawn"
 '
