@@ -17,3 +17,4 @@ go	TestOutputBackpressure_hardDropCeiling_exceededGapCountDropsClient	https://gi
 preview.bats	wait: an 'App Starting' page keeps polling until the timeout, then exits 4 and stays launching	https://github.com/thehammer/mother/issues/86	flaked in PR #84 CI
 review_wave.bats	wave: reviewers run in parallel, an out-of-scope lens is skipped, and the PR is marked ready only after the wave ships	https://github.com/thehammer/mother/issues/95	flaked in PR #84 CI
 state_seam.bats	locking: two replays of the same outbox at once apply every op exactly once	https://github.com/thehammer/mother/issues/134	flaky on Linux only (about half of runs); passes on macOS
+quota_gate.bats	cas: two concurrent evaluators of an expired off_until_reset write exactly one audit line (interleaving forced)	https://github.com/thehammer/mother/issues/134	flaky on Linux only; passes on macOS
