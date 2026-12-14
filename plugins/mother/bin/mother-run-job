@@ -3211,6 +3211,12 @@ _spawn_and_wait() {
                     printf '## Original plan (for reference)\n\n'
                 fi
 
+                _behind=$(jq -r '.branch_behind_base // empty' "$job_file" 2>/dev/null || true)
+                if [ -n "$_behind" ]; then
+                    printf 'Note: branch %s is %s commits behind origin/%s. It was not rebased; rebase only if the plan says so.\n\n' \
+                        "$branch" "$_behind" "$(mother_base_name "$repo_path" "$base_ref")"
+                fi
+
                 cat "$plan_path"
             fi
         } > "$spawn_prompt"
@@ -3736,6 +3742,8 @@ source "$MOTHER_LIB_DIR/state.sh"
 # shellcheck source=/dev/null
 source "$MOTHER_LIB_DIR/worktree.sh"
 # shellcheck source=/dev/null
+source "$MOTHER_LIB_DIR/branch-base.sh"
+# shellcheck source=/dev/null
 source "$MOTHER_LIB_DIR/decision.sh"
 # shellcheck source=/dev/null
 source "$MOTHER_LIB_DIR/locks.sh"
@@ -4001,8 +4009,8 @@ Note: the branch moved on after this checkpoint, so the worktree is detached at 
 work_dir=""
 _workspace_lock_held=0
 if [ "$isolation" = "worktree" ]; then
-    (cd "$repo_path" && git fetch --quiet origin "${base_ref#origin/}" 2>/dev/null || true)
-    # Create the branch + worktree from base_ref.
+    # Branch + worktree come from a freshly fetched origin/<base> (lib/branch-base.sh);
+    # a fetch failure stops the job rather than falling back to a stale local ref.
     wt_path=$(source "$MOTHER_LIB_DIR/worktree.sh" && worktree_path_for_repo "$repo_path" "$branch")
     _resumed_from_ckpt=0
     if mother_worker_mode_active && [ -n "${MOTHER_RESUME_CHECKPOINT:-}" ]; then
@@ -4012,16 +4020,21 @@ if [ "$isolation" = "worktree" ]; then
         _restore_from_checkpoint "$wt_path" || exit 1
         _resumed_from_ckpt=1
     elif [ ! -d "$wt_path" ]; then
-        # If the branch already exists (e.g. adherence rework re-run), add the
-        # worktree pointing at it rather than trying to create a new branch with
-        # -b, which would fail with "branch already exists".
-        if (cd "$repo_path" && git rev-parse --verify "$branch" >/dev/null 2>&1); then
-            (cd "$repo_path" && git worktree add "$wt_path" "$branch") \
-                || { _transition failed "$(jq -nc --arg r "worktree_create_failed" '{reason: $r}')"; exit 1; }
-        else
-            (cd "$repo_path" && git worktree add -b "$branch" "$wt_path" "$base_ref") \
-                || { _transition failed "$(jq -nc --arg r "worktree_create_failed" '{reason: $r}')"; exit 1; }
+        mother_branch_worktree_add "$repo_path" "$branch" "$wt_path" "$base_ref"
+        _mbw_rc=$?
+        if [ "$_mbw_rc" -eq 2 ]; then
+            _transition failed "$(jq -nc --arg b "$(mother_base_name "$repo_path" "$base_ref")" \
+                '{reason: "base_fetch_failed", note: ("could not fetch origin/" + $b)}')"
+            exit 1
+        elif [ "$_mbw_rc" -ne 0 ]; then
+            _transition failed "$(jq -nc --arg r "worktree_create_failed" '{reason: $r}')"
+            exit 1
+        fi
+        if [ "${MOTHER_BRANCH_CREATED:-0}" = "1" ]; then
             _refresh_base_sha "$wt_path"
+        elif [ -n "${MOTHER_BRANCH_BEHIND_BASE:-}" ] && [ "$MOTHER_BRANCH_BEHIND_BASE" -gt 0 ] 2>/dev/null; then
+            _job_update ".branch_behind_base = $MOTHER_BRANCH_BEHIND_BASE"
+            _append_event "branch_behind_base" "$(jq -nc --arg b "$branch" --arg base "$(mother_base_name "$repo_path" "$base_ref")" --argjson n "$MOTHER_BRANCH_BEHIND_BASE" '{branch: $b, base: $base, behind: $n}')"
         fi
         _tm_exclude_path "$wt_path"
     fi
@@ -4060,7 +4073,18 @@ else
     # Both run on every spawn (including resumes) so the workspace contract
     # is symmetrical with lock acquire/release: each acquire pairs with a
     # release, and setup/teardown bracket every cycle.
-    (cd "$work_dir" && git fetch --quiet origin "${base_ref#origin/}" 2>/dev/null) || true
+    # rc 3 (base absent on a reachable remote) falls through to the branch_create_failed path below.
+    _md_frc=0
+    git -C "$work_dir" remote get-url origin >/dev/null 2>&1 \
+        && { _mbw_fetch "$work_dir" "$(mother_base_name "$work_dir" "$base_ref")" || _md_frc=$?; }
+    if [ "$_md_frc" -eq 2 ]; then
+        echo "mother: could not fetch origin/$(mother_base_name "$work_dir" "$base_ref")" >&2
+        _transition failed "$(jq -nc --arg b "$(mother_base_name "$work_dir" "$base_ref")" \
+            '{reason: "base_fetch_failed", note: ("could not fetch origin/" + $b)}')"
+        lock_release "$lock_name" >/dev/null 2>&1 || true
+        _workspace_lock_held=0
+        exit 1
+    fi
 
     # Stash if dirty.
     stash_marker="$RUNNER_DIR/$id.stash"
@@ -4091,7 +4115,10 @@ else
         fi
         _append_event "branch_checked_out" "$(jq -nc --arg b "$branch" '{branch: $b, created: false}')"
     else
-        if ! (cd "$work_dir" && git checkout --quiet -b "$branch" "$base_ref" 2>/dev/null); then
+        _md_start="$base_ref"
+        git -C "$work_dir" remote get-url origin >/dev/null 2>&1 \
+            && _md_start="refs/remotes/origin/$(mother_base_name "$work_dir" "$base_ref")"
+        if ! (cd "$work_dir" && git checkout --quiet -b "$branch" "$_md_start" 2>/dev/null); then
             echo "mother-run-job: failed to create branch $branch from $base_ref" >&2
             _transition failed "$(jq -nc --arg b "$branch" --arg base "$base_ref" '{reason: "branch_create_failed", branch: $b, base: $base}')"
             _restore_auto_stash

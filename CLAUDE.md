@@ -421,6 +421,14 @@ worktree holding the unpushed work. `mother resume`, `mother retry`,
 `awaiting` sub-states are still refused by `retry`/`reconcile`);
 `mother status` shows `[OPERATOR-HOLD]`.
 
+**Fresh base for new job branches.** `lib/branch-base.sh` (`mother_branch_worktree_add`) creates a job's worktree: it
+fetches `origin/<base>` (`<base>` = the job's `base_ref` minus `origin/`; empty resolves `origin/HEAD`, else `main`) and
+cuts a new branch from `refs/remotes/origin/<base>`, never the local ref or `HEAD`. An existing branch is fetched too: a
+local copy strictly behind `origin/<branch>` (or missing) is based on the remote tip, and a branch behind the base is
+recorded as `.branch_behind_base` (event `branch_behind_base`, one-line note in the worker prompt), never rebased. A failed
+fetch fails the job `base_fetch_failed` (`retry_once` class) with no worktree; a repo with no `origin` keeps the old
+local-ref behaviour. The main checkout is only fetched from, never modified (main-dir jobs keep their own checkout contract).
+
 **Rework-advance check.** `_capture_run_baseline` snapshots, before the worker
 spawns, whether an OPEN PR or a pushed origin branch already exists.
 `_verify_run_advanced_or_fail` (first step of `_verify_artifact_or_fail`, after
