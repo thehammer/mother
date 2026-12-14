@@ -1,26 +1,36 @@
 # Mother CI: the full suite (Go broker + bats) on every PR and every push to main.
 #
-#   go         broker gofmt / vet (native + GOOS=darwin) / build / go test         (ubuntu)
-#   shard-plan coverage guard: every tests/*.bats file is in exactly one shard      (ubuntu)
-#   bats       the bats suite, SHARDS shards in parallel                            (macos-15)
-#   bats-worker-mode  the curated lifecycle files (plugins/mother/tests/worker-mode-files.txt) again, with
-#              MOTHER_TEST_DISPATCH_MODE=worker: every job goes through the coordinator and the local worker (macos-15)
-#   ci-ok      the ONE required check: green only if all of the above are green     (ubuntu)
+#   go         broker gofmt / vet (native + GOOS=darwin) / build / go test                       (ubuntu)
+#   shard-plan coverage guard: every tests/*.bats file is in exactly one Linux shard or in the
+#              macOS set (never both, never neither), plus quarantine/skip validation            (ubuntu)
+#   bats       the Linux shards: every file NOT tagged `# requires: macos`, SHARDS in parallel   (ubuntu)
+#   bats-macos the macOS set: ONLY the files tagged `# requires: macos` (run-tests.sh --macos).
+#              One job, because hosted macOS concurrency (5) is shared with nostromo's macOS CI   (macos-15)
+#   bats-worker-mode  the curated lifecycle files (tests/worker-mode-files.txt) again, with
+#              MOTHER_TEST_DISPATCH_MODE=worker: every job goes through the coordinator and the local
+#              worker. It passes on Linux, so it runs there                                       (ubuntu)
+#   ci-ok      the ONE required check: green only if all of the above are green                  (ubuntu)
 #
 # Design notes (see CLAUDE.md "Tests"):
-# - Shards run on macOS because the suite is macOS-first (BSD tools, launchd, osascript shims).
-#   macOS runners are capped at 5 concurrent jobs on Free/Pro/Team, so SHARDS=5 is the fastest
-#   configuration there (6-8 shards would run in two waves). Raise it only if the account's macOS
-#   concurrency is higher or the shards move to Linux (`workflow_dispatch` runner=ubuntu-latest probes that).
+# - The suite is portable, with a handful of exceptions. A test file that genuinely needs macOS (launchd,
+#   plutil/PlistBuddy, osascript, ...) carries a `# requires: macos - <reason>` line in its first 10 lines;
+#   scripts/test-shards.sh reads it. Everything else runs on ubuntu-latest, where capacity is plentiful.
+#   Keep the macOS set small: a macOS job that cannot get a runner cancels itself ("not acquired by Runner
+#   of type hosted") and turns ci-ok red with no test failing.
+# - Linux shards run SHARDS=8: Linux capacity is not the constraint, shorter shards give faster feedback.
+# - Setup (bash 5, fzf, Go, PyYAML, bats-core) is the local composite action .github/actions/bats-setup,
+#   which works on both runner OSes.
 # - The Go job runs on ubuntu: the broker tests have no darwin-specific code (peer_darwin.go is the only
 #   darwin file, no _test.go references GOOS). `GOOS=darwin go vet` catches darwin-only compile errors, and
-#   every macOS shard builds the broker natively. If a Go test turns out to be darwin-only, move `go` to macos-15.
+#   the macOS job builds the broker natively. If a Go test turns out to be darwin-only, move `go` to macos-15.
 # - Caching: setup-go caches the module + build cache (keyed on go.sum); setup-python caches pip. The broker
 #   BINARY is deliberately not cached: with a warm GOCACHE `go build` relinks in seconds, and always
 #   rebuilding removes the stale-binary failure class (broker.bats only builds when the binary is missing).
 # - No paths/paths-ignore filters: a required check must always report.
 # - The live state tree must never be touched: MOTHER_ROOT points at a path that must not exist and
-#   MOTHER_LIVE_ROOT is never set; each shard asserts ~/.mother and the guard path stay absent.
+#   MOTHER_LIVE_ROOT is never set; each job asserts ~/.mother and the guard path stay absent.
+# - workflow_dispatch has no inputs: the old `runner=ubuntu-latest` probe is redundant now that the shards
+#   run on Linux by default and the macOS set is chosen by tag.
 name: test
 
 on:

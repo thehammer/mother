@@ -3067,7 +3067,7 @@ _spawn_and_wait() {
                 && _job_write_doc "$_hold_merged"
         fi
         # The post-exit awaiting path reads these; no worker ran, so the run's log range is empty.
-        log_offset_at_spawn=$(stat -f %z "$log_path" 2>/dev/null || stat -c %s "$log_path" 2>/dev/null || echo 0)
+        log_offset_at_spawn=$(stat -c %s "$log_path" 2>/dev/null || stat -f %z "$log_path" 2>/dev/null || echo 0)
         : "${usage_main_actor:=${phase_agent:-cody}-main}" "${marker_file:=}" "${wrapper:=}" "${usage_state_file:=}"
         return 0
     fi
@@ -4351,7 +4351,7 @@ if [ "${_resumed_from_ckpt:-0}" = "1" ]; then
             _append_event "resume_boundary_restart" "$(jq -nc --arg a "$run_activity_at_start" '{activity: $a, note: "no live session at the loss; the step is re-run"}')"
             # No claude run: stand in for one that ended cleanly, then the post-run checks redo the step.
             exit_code=0; reaped_reason=""; cancel_requested=0; final_result_epoch=0; worker_pid=0
-            log_offset_at_spawn=$(stat -f %z "$log_path" 2>/dev/null || stat -c %s "$log_path" 2>/dev/null || echo 0)
+            log_offset_at_spawn=$(stat -c %s "$log_path" 2>/dev/null || stat -f %z "$log_path" 2>/dev/null || echo 0)
             : "${usage_main_actor:=${phase_agent:-cody}-main}" "${marker_file:=}" "${wrapper:=}" "${usage_state_file:=}"
             _job_update '.worker_pid = null' ;;
         *)

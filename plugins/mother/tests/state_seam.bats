@@ -1045,7 +1045,7 @@ _ss_go_list() {
         _ss_op 2 job.set '{"set":{"attention":"x"},"del":[]}'
         _ss_op 3 job.set '{"set":{"gates":7},"del":[]}'
         _ss_op 4 job.set '{"set":{"live_cost_usd":-5},"del":[]}'
-        _ss_op 5 job.set "$(jq -nc --arg q "$big" '{set: {question: $q}, del: []}')"
+        _ss_op 5 job.set "$(printf '%s' "$big" | jq -Rsc '{set: {question: .}, del: []}')"
         _ss_op 6 job.set '{"set":{"activity":"has space"},"del":[]}'
         _ss_op 7 job.set '{"set":{"session_id":"a..b"},"del":[]}'
         _ss_op 8 job.set '{"set":{"started_at":""},"del":[]}'
