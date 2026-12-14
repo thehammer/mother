@@ -93,8 +93,8 @@ if command -v mother >/dev/null 2>&1; then
         else printf '  – %-12s not running (legacy mode starts none)\n' "local worker"; fi
         _sock="$_drunner/coord/worker.sock"
         if [ -S "$_sock" ]; then
-            _sp=$(stat -f %Lp "$_sock" 2>/dev/null || stat -c %a "$_sock" 2>/dev/null)
-            _dp=$(stat -f %Lp "$_drunner/coord" 2>/dev/null || stat -c %a "$_drunner/coord" 2>/dev/null)
+            _sp=$(stat -c %a "$_sock" 2>/dev/null || stat -f %Lp "$_sock" 2>/dev/null)
+            _dp=$(stat -c %a "$_drunner/coord" 2>/dev/null || stat -f %Lp "$_drunner/coord" 2>/dev/null)
             if [ "$_sp" = "600" ] && [ "$_dp" = "700" ]; then
                 printf '  ✓ %-12s socket 0%s in a 0%s directory\n' "permissions" "$_sp" "$_dp"
             else

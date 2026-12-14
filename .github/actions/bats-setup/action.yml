@@ -1,0 +1,60 @@
+name: bats-setup
+description: Toolchain for Mother's bats jobs on ubuntu-latest and macos-15 (bash 5, fzf, Go, Python + PyYAML, bats-core).
+runs:
+  using: composite
+  steps:
+    - name: Shard output dir
+      shell: bash
+      run: echo "MOTHER_TEST_OUT=$RUNNER_TEMP/bats-out" >> "$GITHUB_ENV"
+    # macOS: the runner's `bash` is /bin/bash 3.2.57; the suite (and the dev machine, where Homebrew's bash
+    # leads PATH) runs on bash 5, and several tests fail under 3.2 (nested quotes in $(...), etc.).
+    # fzf is needed by progress_flags.bats (otherwise a strict-mode skip).
+    - name: Homebrew bash and fzf
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install bash fzf
+        echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+    # Linux: bash 5 is already the system bash; only fzf is missing.
+    - name: fzf
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq fzf
+    # setup-go can't parse `.tool-versions` ("golang 1.26.0"): read the version ourselves.
+    - name: Go version from .tool-versions
+      id: gover
+      shell: bash
+      run: echo "version=$(awk '$1 == "golang" { print $2 }' plugins/mother/broker/.tool-versions)" >> "$GITHUB_OUTPUT"
+    - uses: actions/setup-go@v5
+      with:
+        go-version: ${{ steps.gover.outputs.version }}
+        cache-dependency-path: plugins/mother/broker/go.sum
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.14'
+        cache: pip
+        cache-dependency-path: plugins/mother/requirements-ci.txt
+    - name: Install PyYAML
+      shell: bash
+      run: pip install -r plugins/mother/requirements-ci.txt
+    - name: Install bats-core
+      shell: bash
+      run: |
+        git clone --depth 1 --branch v1.13.0 https://github.com/bats-core/bats-core "$RUNNER_TEMP/bats"
+        "$RUNNER_TEMP/bats/install.sh" "$HOME/.local"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+    - name: Git defaults
+      shell: bash
+      run: git config --global init.defaultBranch main
+    - name: Tool versions
+      shell: bash
+      run: |
+        bash --version | head -1
+        bash -c '[ "${BASH_VERSINFO[0]}" -ge 5 ]' || { echo "::error::bash on PATH is not 5.x"; exit 1; }
+        fzf --version
+        bats --version
+        jq --version
+        python3 --version
+        python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
+        go version
+        git --version

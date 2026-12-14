@@ -274,7 +274,7 @@ _stack_id() { printf 'job-%s' "$(_slug "$1")"; }
 _url() { printf 'https://stk-%s-%s.example.invalid' "$(_stack_id "$1")" "$2"; }
 _sha7() { printf '%s' "$1" | cut -c1-7; }
 _head() { git -C "$WORK" rev-parse HEAD; }
-_mode() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 _real() { (cd "$1" && pwd -P); }
 
 # Cut <branch> from main with one commit; HEAD stays on it. Not pushed.
@@ -1093,7 +1093,7 @@ SHIM
 
 @test "_preview_tmp creates the captured-stderr file 0600 even under a permissive umask" {
     umask 022
-    run bash -c 'source "$MOTHER_LIB_DIR/preview.sh"; umask 022; t=$(_preview_tmp); stat -f %Lp "$t.err" 2>/dev/null || stat -c %a "$t.err"; stat -f %Lp "$t" 2>/dev/null || stat -c %a "$t"'
+    run bash -c 'source "$MOTHER_LIB_DIR/preview.sh"; umask 022; t=$(_preview_tmp); stat -c %a "$t.err" 2>/dev/null || stat -f %Lp "$t.err"; stat -c %a "$t" 2>/dev/null || stat -f %Lp "$t"'
     [ "$status" -eq 0 ]
     [ "${lines[0]}" = "600" ]
     [ "${lines[1]}" = "600" ]

@@ -5128,7 +5128,8 @@ cmd_archive() {
 
     local cutoff_epoch cutoff_iso
     cutoff_epoch=$(( $(date +%s) - older_than * 86400 ))
-    cutoff_iso=$(date -u -r "$cutoff_epoch" +%Y-%m-%dT%H:%M:%SZ)
+    cutoff_iso=$(date -u -r "$cutoff_epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
+        || date -u -d "@$cutoff_epoch" +%Y-%m-%dT%H:%M:%SZ)
 
     local moved=0 teardown_only=0 skipped=0
     local f state finished id drained rc

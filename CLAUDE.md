@@ -320,11 +320,19 @@ the bats result: with no args both halves run and the script prints `go: PASS|FA
 
 - **ThreatDown:** `broker.bats` and `contract.bats` run Python socket clients, which ThreatDown has flagged
   ("Reverse Shell via Python", and the alert emails other people). Prefer CI for those two files.
-- **Sharding:** CI runs `SHARDS` (workflow env, currently 5 = the macOS concurrency cap on the Free plan)
-  `bats` shards on `macos-15`. `scripts/test-shards.sh` assigns each top-level `tests/*.bats` file to a shard by
-  greedy longest-processing-time over `tests/shard-weights.tsv` (per-file seconds); a file with no weight gets the
-  median, so new test files are picked up automatically. The `shard-plan` job fails if a file is in no shard or two
-  shards, or a `*.bats` file sits in a subdirectory (bats would silently skip it). Refresh weights from a CI run:
+- **Linux by default, macOS by tag.** CI runs the bats suite on `ubuntu-latest`; hosted macOS concurrency (5) is shared
+  with other repos' macOS CI, and a macOS job that cannot get a runner is cancelled, turning `ci-ok` red with no test
+  failing. A test file that genuinely needs macOS (launchd, `plutil`/PlistBuddy, `osascript`, BSD-only behaviour) gets
+  one line in its first 10 lines, under the shebang: `# requires: macos - <reason>`. `scripts/test-shards.sh macos`
+  lists the tagged files (the single `bats (macOS)` job runs them via `run-tests.sh --macos`); `test-shards.sh linux`
+  is everything else (the Linux shards). Tag as a last resort: first make the test or shim portable (GNU `stat -c`
+  before BSD `stat -f`, `date -d @N` fallback for `date -r N`, no >128 KB single argv element). On GNU `stat -f` is
+  filesystem status and prints junk with exit 0, so try the GNU form first. Worker-mode files run on Linux too.
+- **Sharding:** CI runs `SHARDS` (workflow env, currently 8) Linux `bats` shards. `scripts/test-shards.sh` assigns each
+  untagged top-level `tests/*.bats` file to a shard by greedy longest-processing-time over `tests/shard-weights.tsv`
+  (per-file seconds); a file with no weight gets the median, so new test files are picked up automatically. The
+  `shard-plan` job fails if a file is in no shard and not tagged, in two places, or a `*.bats` file sits in a
+  subdirectory (bats would silently skip it). Refresh weights from a CI run:
   `gh run download <run-id> -p 'bats-timings-*' -D /tmp/t && plugins/mother/scripts/test-shards.sh weights /tmp/t`.
   `MOTHER_TEST_LANES=2` runs two file lists concurrently inside a shard.
 - **Quarantine:** `tests/quarantine.tsv` lists known-flaky tests (`target<TAB>name<TAB>issue URL<TAB>note`; target is

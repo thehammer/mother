@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# requires: macos - validates the launchd plist with plutil (Darwin only; skips elsewhere)
 # launchd_plist.bats — tests for the launchd agent plist template.
 #
 # Contract under test: the template at launchd/com.thehammer.mother.plist
