@@ -1485,9 +1485,11 @@ _ss_emit() {
     for i in $(seq 1 25); do
         _ss_op "$i" event.append "$(jq -nc --argjson n "$i" '{line: ({ts:"2026-11-08T12:00:00.000Z",kind:"n",detail:{n:$n}} | tojson)}')"
     done > "$ops"
-    ( _ss_in_world "$SS_C" 0 bash -c '"$0" "$1" "$2" < "$3"' "$SS_COORD_APPLY" "$SS_C" "$id" "$ops" >/dev/null 2>&1 ) & p1=$!
-    ( _ss_in_world "$SS_C" 0 bash -c '"$0" "$1" "$2" < "$3"' "$SS_COORD_APPLY" "$SS_C" "$id" "$ops" >/dev/null 2>&1 ) & p2=$!
+    ( _ss_in_world "$SS_C" 0 bash -c '"$0" "$1" "$2" < "$3"' "$SS_COORD_APPLY" "$SS_C" "$id" "$ops" >"$BATS_TEST_TMPDIR/r1.out" 2>&1; echo "rc=$?" >> "$BATS_TEST_TMPDIR/r1.out" ) & p1=$!
+    ( _ss_in_world "$SS_C" 0 bash -c '"$0" "$1" "$2" < "$3"' "$SS_COORD_APPLY" "$SS_C" "$id" "$ops" >"$BATS_TEST_TMPDIR/r2.out" 2>&1; echo "rc=$?" >> "$BATS_TEST_TMPDIR/r2.out" ) & p2=$!
     wait "$p1" || true; wait "$p2" || true
+    echo "DIAG lines=$(wc -l < "$SS_C/events/$id.jsonl" | tr -d ' ')" >&2; sed 's/^/DIAG r1: /' "$BATS_TEST_TMPDIR/r1.out" >&2; sed 's/^/DIAG r2: /' "$BATS_TEST_TMPDIR/r2.out" >&2
+    jq -c '.detail.n' "$SS_C/events/$id.jsonl" 2>&1 | tr '\n' ' ' | sed 's/^/DIAG ns: /' >&2
     [ "$(wc -l < "$SS_C/events/$id.jsonl" | tr -d ' ')" = "25" ]
     [ "$(jq -s 'map(.detail.n) | unique | length' "$SS_C/events/$id.jsonl")" = "25" ]
 }
