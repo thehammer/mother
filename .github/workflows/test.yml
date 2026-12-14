@@ -103,9 +103,13 @@ jobs:
       # leads PATH) runs on bash 5, and several tests fail under 3.2 (nested quotes in $(...), etc.).
       # fzf is needed by progress_flags.bats (otherwise a strict-mode skip).
       - name: Homebrew bash and fzf
+        if: runner.os == 'macOS'
         run: |
           HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install bash fzf
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+      - name: fzf
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fzf
       # setup-go can't parse `.tool-versions` ("golang 1.26.0"): read the version ourselves.
       - name: Go version from .tool-versions
         id: gover
@@ -181,9 +185,13 @@ jobs:
       - name: Shard output dir
         run: echo "MOTHER_TEST_OUT=$RUNNER_TEMP/bats-out" >> "$GITHUB_ENV"
       - name: Homebrew bash and fzf
+        if: runner.os == 'macOS'
         run: |
           HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install bash fzf
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+      - name: fzf
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fzf
       - name: Go version from .tool-versions
         id: gover
         run: echo "version=$(awk '$1 == "golang" { print $2 }' plugins/mother/broker/.tool-versions)" >> "$GITHUB_OUTPUT"
