@@ -3176,6 +3176,18 @@ sys.stdout.write(text or "")
     cat "$log_path" 2>/dev/null
 }
 
+# _gh_bounded <label> <timeout_secs> <out_file> gh <args...>
+# Runs one `gh` call under _bounded_run (so a hung gh can never stall the
+# caller; the runner's tick is single-threaded). Pager/prompt env is pinned so
+# gh spawns no child. Returns gh's status; 137 (watchdog kill) also prints one
+# line naming <label> to stderr so a timed-out review says what hung.
+_gh_bounded() {
+    local label="$1" secs="$2" out="$3" rc=0; shift 3
+    GH_PAGER= PAGER=cat GH_PROMPT_DISABLED=1 _bounded_run "$secs" "$out" "$@" || rc=$?
+    [ "$rc" -ne 137 ] || echo "mother: gh call timed out after ${secs}s: $label" >&2
+    return "$rc"
+}
+
 # ---------- review-phase ----------
 #
 # Run a single reviewer (ada, archie, or perri) in the `review` request type
@@ -3313,8 +3325,15 @@ cmd_review_phase() {
             if [ "$key" = "pr_comments" ]; then
                 # Best-effort gather of PR comments.
                 if [ -n "${pr_url:-}" ]; then
-                    pr_comments_section=$(gh pr view "$pr_url" --comments 2>/dev/null \
-                        || echo "(no PR comments available)")
+                    local _rp_out _rp_rc=0
+                    _rp_out=$(mktemp "${TMPDIR:-/tmp}/mother-gh.XXXXXX")
+                    _gh_bounded "gh pr view --comments" "${MOTHER_GH_TIMEOUT:-10}" "$_rp_out" \
+                        gh pr view "$pr_url" --comments || _rp_rc=$?
+                    if [ "$_rp_rc" -eq 137 ]; then
+                        rm -f "$_rp_out"; return 2
+                    elif [ "$_rp_rc" -eq 0 ]; then pr_comments_section=$(cat "$_rp_out")
+                    else pr_comments_section="(no PR comments available)"; fi
+                    rm -f "$_rp_out"
                 else
                     pr_comments_section="(no PR yet)"
                 fi
@@ -3927,9 +3946,27 @@ cmd_adherence_review() {
         [ -n "$pre_mb" ] && pr_diff=$(git -C "$pre_work_dir" diff "$pre_mb" HEAD 2>/dev/null)
     fi
     if [ -n "$pr_url" ]; then
-        [ -n "${pr_diff:-}" ] || pr_diff=$(gh pr diff "$pr_url" 2>/dev/null || echo "(diff unavailable)")
-        pr_checks=$(gh pr checks "$pr_url" 2>/dev/null || echo "(CI status unavailable)")
-        pr_comments=$(gh pr view "$pr_url" --comments 2>/dev/null || echo "(comments unavailable)")
+        # Every gh call is bounded; a timeout makes the review inconclusive
+        # (rc 2), never a pass or fail verdict.
+        local _gh_out _gh_rc
+        _gh_out=$(mktemp "${TMPDIR:-/tmp}/mother-gh.XXXXXX")
+        if [ -z "${pr_diff:-}" ]; then
+            _gh_rc=0
+            _gh_bounded "gh pr diff" "${MOTHER_GH_DIFF_TIMEOUT:-30}" "$_gh_out" gh pr diff "$pr_url" || _gh_rc=$?
+            [ "$_gh_rc" -ne 137 ] || { rm -f "$_gh_out"; return 2; }
+            if [ "$_gh_rc" -eq 0 ]; then pr_diff=$(cat "$_gh_out"); else pr_diff="(diff unavailable)"; fi
+        fi
+        _gh_rc=0
+        _gh_bounded "gh pr checks" "${MOTHER_GH_TIMEOUT:-10}" "$_gh_out" gh pr checks "$pr_url" || _gh_rc=$?
+        [ "$_gh_rc" -ne 137 ] || { rm -f "$_gh_out"; return 2; }
+        pr_checks=$(cat "$_gh_out")
+        # gh pr checks exits non-zero for pending/failing checks but still prints them.
+        [ "$_gh_rc" -eq 0 ] || pr_checks=$(printf '%s\n(CI status unavailable)' "$pr_checks")
+        _gh_rc=0
+        _gh_bounded "gh pr view --comments" "${MOTHER_GH_TIMEOUT:-10}" "$_gh_out" gh pr view "$pr_url" --comments || _gh_rc=$?
+        [ "$_gh_rc" -ne 137 ] || { rm -f "$_gh_out"; return 2; }
+        if [ "$_gh_rc" -eq 0 ]; then pr_comments=$(cat "$_gh_out"); else pr_comments="(comments unavailable)"; fi
+        rm -f "$_gh_out"
     else
         [ -n "${pr_diff:-}" ] || pr_diff="(diff unavailable)"
         pr_checks="(no PR: no_pr job)"

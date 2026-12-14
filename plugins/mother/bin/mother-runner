@@ -2573,8 +2573,20 @@ _run_adherence_pending() {
             # skipping the failed_first requeue below. Use PIPESTATUS instead of
             # relying on the pipeline's own exit status (bash 3.2-compatible;
             # macOS ships 3.2.57 per repo convention).
-            "$MOTHER_BIN_DIR/mother" adherence-review "$id" 2>&1 | while read -r line; do _log "adherence: $line"; done
-            local review_rc=${PIPESTATUS[0]}
+            # Backstop: the review runs an LLM and its own gh calls; bound the whole thing so a
+            # hang can never freeze this single-threaded loop. 137 (watchdog kill) = inconclusive
+            # (rc 2): the job is left as it is and retried on a later tick. The review's stderr is
+            # folded into stdout by the inner `sh` (same pid, via exec) so nothing is lost.
+            local review_out review_rc=0
+            review_out=$(mktemp "${TMPDIR:-/tmp}/mother-adherence.XXXXXX")
+            _bounded_run "${MOTHER_ADHERENCE_REVIEW_TIMEOUT:-1200}" "$review_out" \
+                sh -c 'exec "$@" 2>&1' sh "$MOTHER_BIN_DIR/mother" adherence-review "$id" || review_rc=$?
+            while read -r line; do _log "adherence: $line"; done < "$review_out"
+            rm -f "$review_out"
+            if [ "$review_rc" -eq 137 ]; then
+                _log "adherence review for $id timed out after ${MOTHER_ADHERENCE_REVIEW_TIMEOUT:-1200}s (MOTHER_ADHERENCE_REVIEW_TIMEOUT) — inconclusive"
+                review_rc=2
+            fi
             if [ "$review_rc" -eq 0 ]; then
                 _log "adherence review passed for $id"
             elif [ "$review_rc" -eq 1 ]; then

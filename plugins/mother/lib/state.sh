@@ -125,12 +125,16 @@ _atomic_write() {
 # Runs an EXTERNAL command with a wall-clock bound, using the same
 # background-race watchdog idiom as `_docker_reachable` (lib/teardown.sh) and
 # `_maybe_archive` (bin/mother-runner): race the command against a
-# `sleep N; kill -9`. The command is `exec`'d inside the background subshell
-# so the killed pid IS the command (no orphaned grandchild); that means it must
-# be an executable, not a shell function. stdout goes to <stdout_file> (or is
-# discarded with "-"); stderr is discarded. Returns the command's exit status,
-# or 137 when the watchdog killed it. Callers that must never stall a single-
-# threaded loop (notifier transports, `gh` polls) go through this.
+# `sleep N; kill -9`. The command is `exec`'d inside the background subshell,
+# so the watchdog kills exactly that one pid. It does NOT signal a process
+# group: any child the command itself spawned (a pager, credential helper, a
+# script's subprocess) survives and is orphaned. Callers must therefore pass a
+# command that does not fork long-lived children (e.g. set GH_PAGER=/PAGER=cat
+# for gh) and it must be an executable, not a shell function. stdout goes to
+# <stdout_file> (or is discarded with "-"); stderr is discarded. Returns the
+# command's exit status, or 137 when the watchdog killed it. Callers that must
+# never stall a single-threaded loop (notifier transports, `gh` polls) go
+# through this.
 _bounded_run() {
     local secs="$1" out="$2"; shift 2
     [ "$out" = "-" ] && out=/dev/null

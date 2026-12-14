@@ -653,3 +653,86 @@ GH
     run jq -r '.adherence_pending' "$JOBS_DIR/job-gh-hang.json"
     [ "$output" = "false" ]
 }
+
+# ---------------------------------------------------------------------------
+# `mother adherence-review` bounds every gh call: a hang is inconclusive (rc 2),
+# never a pass or fail verdict.
+
+# _gh_hang_on <subcommand> [flag] — mock gh that hangs only on `gh pr <subcommand> <url> [flag]`.
+_gh_hang_on() {
+    cat > "$_MOCK_BIN/gh" <<GH
+#!/usr/bin/env bash
+if [ "\$2" = "$1" ] && [ "\${4:-}" = "${2:-}" ]; then exec sleep 30; fi
+echo "(mock gh output)"
+exit 0
+GH
+    chmod +x "$_MOCK_BIN/gh"
+}
+
+@test "adherence-review: hung 'gh pr view --comments' is bounded and inconclusive (rc 2)" {
+    _make_succeeded_job "job-hang-comments"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_GH_TIMEOUT=1
+    _gh_hang_on view --comments
+    local start=$SECONDS
+    run mother adherence-review "job-hang-comments"
+    [ "$status" -eq 2 ]
+    [ $((SECONDS - start)) -lt 20 ]
+    [[ "$output" == *"gh call timed out"*"gh pr view --comments"* ]]
+    run jq -r '.adherence_status // "none"' "$JOBS_DIR/job-hang-comments.json"
+    [ "$output" = "none" ]
+}
+
+@test "adherence-review: hung 'gh pr diff' is bounded and inconclusive (rc 2)" {
+    _make_succeeded_job "job-hang-diff"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_GH_DIFF_TIMEOUT=1
+    _gh_hang_on diff
+    local start=$SECONDS
+    run mother adherence-review "job-hang-diff"
+    [ "$status" -eq 2 ]
+    [ $((SECONDS - start)) -lt 20 ]
+    [[ "$output" == *"gh call timed out"*"gh pr diff"* ]]
+    run jq -r '.adherence_status // "none"' "$JOBS_DIR/job-hang-diff.json"
+    [ "$output" = "none" ]
+}
+
+@test "adherence-review: hung 'gh pr checks' is bounded and inconclusive (rc 2)" {
+    _make_succeeded_job "job-hang-checks"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_GH_TIMEOUT=1
+    _gh_hang_on checks
+    local start=$SECONDS
+    run mother adherence-review "job-hang-checks"
+    [ "$status" -eq 2 ]
+    [ $((SECONDS - start)) -lt 20 ]
+    [[ "$output" == *"gh call timed out"*"gh pr checks"* ]]
+    run jq -r '.adherence_status // "none"' "$JOBS_DIR/job-hang-checks.json"
+    [ "$output" = "none" ]
+}
+
+@test "adherence loop: hung review is cut off by MOTHER_ADHERENCE_REVIEW_TIMEOUT, job left as is" {
+    _make_succeeded_job "job-review-hang"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_ADHERENCE_REVIEW_TIMEOUT=2
+    # Runner's own lookups (--json) answer at once; the review's `pr diff` hangs
+    # far longer than the backstop (its own bound is left generous on purpose).
+    export MOTHER_GH_DIFF_TIMEOUT=60
+    cat > "$_MOCK_BIN/gh" <<'GH'
+#!/usr/bin/env bash
+if [ "$2" = "diff" ]; then exec sleep 30; fi
+echo "(mock gh output)"
+exit 0
+GH
+    chmod +x "$_MOCK_BIN/gh"
+
+    local start=$SECONDS
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    [ $((SECONDS - start)) -lt 25 ]
+
+    run jq -r '.state' "$JOBS_DIR/job-review-hang.json"
+    [ "$output" = "succeeded" ]
+    run jq -r '.adherence_status // "none"' "$JOBS_DIR/job-review-hang.json"
+    [ "$output" = "none" ]
+}
