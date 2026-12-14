@@ -500,7 +500,7 @@ _ss_assert_equivalent() {
 
 # _ss_op <seq> <type> <data-json> — one hand-written outbox line.
 _ss_op() {
-    # data goes in on stdin: a single argv element over 128 KB (the 300 KB question test) fails on Linux.
+    # data goes in on stdin: Linux caps a single argv element at 128 KB.
     printf '%s' "$3" | jq -c --argjson seq "$1" --arg t "$2" \
         '{seq: $seq, t: $t, ts: "2026-11-08T12:00:00.000Z", data: .}'
 }
@@ -1037,10 +1037,10 @@ _ss_go_list() {
     [ "$(jq -r '.state' "$SS_C/jobs/$id.json")" = "cancelled" ]
 }
 
-@test "kinds: wrongly typed or oversized values (worker_pid abc, attention x, gates 7, live_cost_usd -5, a 300 KB question) are refused; a valid op still applies" {
+@test "kinds: wrongly typed or oversized values (worker_pid abc, attention x, gates 7, live_cost_usd -5, a 20 KB question) are refused; a valid op still applies" {
     local id="kinds-1" ops="$BATS_TEST_TMPDIR/kinds.ndjson" big k
     _ss_seed_hand "$id"
-    big=$(head -c 307200 /dev/zero | tr '\0' 'q')
+    big=$(head -c 20000 /dev/zero | tr '\0' 'q')
     {
         _ss_op 1 job.set '{"set":{"worker_pid":"abc"},"del":[]}'
         _ss_op 2 job.set '{"set":{"attention":"x"},"del":[]}'
@@ -1488,7 +1488,6 @@ _ss_emit() {
     ( _ss_in_world "$SS_C" 0 bash -c '"$0" "$1" "$2" < "$3"' "$SS_COORD_APPLY" "$SS_C" "$id" "$ops" >/dev/null 2>&1 ) & p1=$!
     ( _ss_in_world "$SS_C" 0 bash -c '"$0" "$1" "$2" < "$3"' "$SS_COORD_APPLY" "$SS_C" "$id" "$ops" >/dev/null 2>&1 ) & p2=$!
     wait "$p1" || true; wait "$p2" || true
-    echo "lines: $(wc -l < "$SS_C/events/$id.jsonl" | tr -d ' ')" >&2; cat "$SS_C/events/$id.jsonl" | head -60 >&2; ls -la "$SS_C/runner/leases/applied" >&2
     [ "$(wc -l < "$SS_C/events/$id.jsonl" | tr -d ' ')" = "25" ]
     [ "$(jq -s 'map(.detail.n) | unique | length' "$SS_C/events/$id.jsonl")" = "25" ]
 }
