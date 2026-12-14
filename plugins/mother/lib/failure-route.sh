@@ -35,7 +35,7 @@ mother_failure_class() {
             # A job whose worker was lost and whose work cannot be restored (or keeps being lost) must never
             # be re-run from scratch by an escalation: the operator decides.
             echo "hold" ;;
-        worktree_create_failed|runner_died_early|unspecified|"")
+        worktree_create_failed|base_fetch_failed|runner_died_early|unspecified|"")
             echo "retry_once" ;;
         *)
             echo "escalate" ;;

@@ -158,8 +158,11 @@ worktree_create() {
         # Branch exists, create worktree
         git worktree add "$worktree_path" "$branch"
     elif [[ "$create_branch" == "true" ]]; then
-        # Create new branch and worktree
-        git worktree add -b "$branch" "$worktree_path"
+        # Create new branch and worktree from a freshly fetched origin/<base>,
+        # never the main checkout's HEAD or local ref (lib/branch-base.sh).
+        # Leaves the main checkout untouched; fetch failure is an error.
+        source "$(dirname "${BASH_SOURCE[0]}")/branch-base.sh"
+        mother_branch_worktree_add "$main_repo" "$branch" "$worktree_path" "${3:-}"
     else
         # Check if it's a remote branch
         if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
