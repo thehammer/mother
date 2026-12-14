@@ -135,7 +135,7 @@ union_of_picks() {
 
 assert_partition() {
     local m="$1" expected got dups
-    expected="$("$TS" list)"
+    expected="$("$TS" linux)"
     got="$(union_of_picks "$m" | sort)"
     dups="$(union_of_picks "$m" | sort | uniq -d)"
     [ -z "$dups" ] || { echo "duplicates for M=$m: $dups"; return 1; }
@@ -159,6 +159,34 @@ assert_partition() {
     # list matches the actual top-level bats files
     expected="$(cd "$_PLUGIN_DIR/tests" && ls -1 ./*.bats | sed 's|^\./||' | LC_ALL=C sort)"
     [ "$("$TS" list)" = "$expected" ]
+    # ...and every one of them is in the Linux set or the macOS set, never both
+    [ "$( { "$TS" linux; "$TS" macos; } | LC_ALL=C sort)" = "$expected" ]
+    [ -z "$( { "$TS" linux; "$TS" macos; } | LC_ALL=C sort | uniq -d)" ]
+}
+
+# --------------------------------------------- 1b. macOS-only tag
+
+@test "a file tagged '# requires: macos' is in the macOS set and in no Linux shard" {
+    mk_bats a.bats; mk_bats b.bats; mk_bats c.bats
+    sed -i.bak '1a\
+# requires: macos - needs plutil
+' "$MOTHER_TESTS_DIR/b.bats"
+    run "$TS" macos
+    [ "$output" = "b.bats" ]
+    run "$TS" linux
+    [ "$output" = "$(printf 'a.bats\nc.bats')" ]
+    [ -z "$( { "$TS" pick 1 2; "$TS" pick 2 2; } | grep -x b.bats)" ]
+    [ "$("$TS" list | wc -l | tr -d ' ')" = "3" ]
+    run "$TS" check 2
+    [ "$status" -eq 0 ]
+}
+
+@test "the macOS marker is only read from the first 10 lines and must be an exact marker" {
+    mk_bats a.bats; mk_bats b.bats
+    { for _i in 1 2 3 4 5 6 7 8 9 10; do echo "# filler"; done; echo "# requires: macos"; } >> "$MOTHER_TESTS_DIR/a.bats"
+    echo "# requires: macosx" >> "$MOTHER_TESTS_DIR/b.bats"
+    run "$TS" macos
+    [ -z "$output" ]
 }
 
 @test "list prints sorted basenames of top-level bats files only" {

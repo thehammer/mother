@@ -2654,11 +2654,12 @@ _terminate_worker() {
 }
 
 # _log_mtime: epoch seconds of the log file's last write, or 0 if missing.
-# Wrapped because macOS uses `stat -f %m` and Linux uses `stat -c %Y`.
+# Wrapped because macOS uses `stat -f %m` and Linux uses `stat -c %Y`; GNU first, since GNU `stat -f` is
+# filesystem status and prints garbage with exit 0 for `%m`/`%z`.
 _log_mtime() {
     [ -f "$log_path" ] || { echo 0; return; }
-    stat -f %m "$log_path" 2>/dev/null \
-        || stat -c %Y "$log_path" 2>/dev/null \
+    stat -c %Y "$log_path" 2>/dev/null \
+        || stat -f %m "$log_path" 2>/dev/null \
         || echo 0
 }
 
@@ -3066,7 +3067,7 @@ _spawn_and_wait() {
                 && _job_write_doc "$_hold_merged"
         fi
         # The post-exit awaiting path reads these; no worker ran, so the run's log range is empty.
-        log_offset_at_spawn=$(stat -f %z "$log_path" 2>/dev/null || stat -c %s "$log_path" 2>/dev/null || echo 0)
+        log_offset_at_spawn=$(stat -c %s "$log_path" 2>/dev/null || stat -f %z "$log_path" 2>/dev/null || echo 0)
         : "${usage_main_actor:=${phase_agent:-cody}-main}" "${marker_file:=}" "${wrapper:=}" "${usage_state_file:=}"
         return 0
     fi
@@ -3377,8 +3378,8 @@ WRAP
     _pr_rejected_urls=""   # rejected-scrape memory is per spawn (see _reject_scraped_pr_url)
     _pr_transient_failures=""
     if [ -f "$log_path" ]; then
-        log_offset_at_spawn=$(stat -f %z "$log_path" 2>/dev/null \
-            || stat -c %s "$log_path" 2>/dev/null \
+        log_offset_at_spawn=$(stat -c %s "$log_path" 2>/dev/null \
+            || stat -f %z "$log_path" 2>/dev/null \
             || echo 0)
     fi
 
@@ -3676,8 +3677,8 @@ _record_run_usage_for_last_spawn() {
     local wall_time=0
     [ "$started_epoch" -gt 0 ] && wall_time=$(( now_epoch - started_epoch ))
     local log_size=0
-    [ -f "$log_path" ] && log_size=$(stat -f %z "$log_path" 2>/dev/null \
-        || stat -c %s "$log_path" 2>/dev/null || echo 0)
+    [ -f "$log_path" ] && log_size=$(stat -c %s "$log_path" 2>/dev/null \
+        || stat -f %z "$log_path" 2>/dev/null || echo 0)
     local retry_count; retry_count=$(jq -r '.retry_count // 0' "$job_file" 2>/dev/null)
     local esc_count_val; esc_count_val=$(jq -r '.escalation_count // 0' "$job_file" 2>/dev/null)
 
@@ -4350,7 +4351,7 @@ if [ "${_resumed_from_ckpt:-0}" = "1" ]; then
             _append_event "resume_boundary_restart" "$(jq -nc --arg a "$run_activity_at_start" '{activity: $a, note: "no live session at the loss; the step is re-run"}')"
             # No claude run: stand in for one that ended cleanly, then the post-run checks redo the step.
             exit_code=0; reaped_reason=""; cancel_requested=0; final_result_epoch=0; worker_pid=0
-            log_offset_at_spawn=$(stat -f %z "$log_path" 2>/dev/null || stat -c %s "$log_path" 2>/dev/null || echo 0)
+            log_offset_at_spawn=$(stat -c %s "$log_path" 2>/dev/null || stat -f %z "$log_path" 2>/dev/null || echo 0)
             : "${usage_main_actor:=${phase_agent:-cody}-main}" "${marker_file:=}" "${wrapper:=}" "${usage_state_file:=}"
             _job_update '.worker_pid = null' ;;
         *)

@@ -1,26 +1,36 @@
 # Mother CI: the full suite (Go broker + bats) on every PR and every push to main.
 #
-#   go         broker gofmt / vet (native + GOOS=darwin) / build / go test         (ubuntu)
-#   shard-plan coverage guard: every tests/*.bats file is in exactly one shard      (ubuntu)
-#   bats       the bats suite, SHARDS shards in parallel                            (macos-15)
-#   bats-worker-mode  the curated lifecycle files (plugins/mother/tests/worker-mode-files.txt) again, with
-#              MOTHER_TEST_DISPATCH_MODE=worker: every job goes through the coordinator and the local worker (macos-15)
-#   ci-ok      the ONE required check: green only if all of the above are green     (ubuntu)
+#   go         broker gofmt / vet (native + GOOS=darwin) / build / go test                       (ubuntu)
+#   shard-plan coverage guard: every tests/*.bats file is in exactly one Linux shard or in the
+#              macOS set (never both, never neither), plus quarantine/skip validation            (ubuntu)
+#   bats       the Linux shards: every file NOT tagged `# requires: macos`, SHARDS in parallel   (ubuntu)
+#   bats-macos the macOS set: ONLY the files tagged `# requires: macos` (run-tests.sh --macos).
+#              One job, because hosted macOS concurrency (5) is shared with nostromo's macOS CI   (macos-15)
+#   bats-worker-mode  the curated lifecycle files (tests/worker-mode-files.txt) again, with
+#              MOTHER_TEST_DISPATCH_MODE=worker: every job goes through the coordinator and the local
+#              worker. It passes on Linux, so it runs there                                       (ubuntu)
+#   ci-ok      the ONE required check: green only if all of the above are green                  (ubuntu)
 #
 # Design notes (see CLAUDE.md "Tests"):
-# - Shards run on macOS because the suite is macOS-first (BSD tools, launchd, osascript shims).
-#   macOS runners are capped at 5 concurrent jobs on Free/Pro/Team, so SHARDS=5 is the fastest
-#   configuration there (6-8 shards would run in two waves). Raise it only if the account's macOS
-#   concurrency is higher or the shards move to Linux (`workflow_dispatch` runner=ubuntu-latest probes that).
+# - The suite is portable, with a handful of exceptions. A test file that genuinely needs macOS (launchd,
+#   plutil/PlistBuddy, osascript, ...) carries a `# requires: macos - <reason>` line in its first 10 lines;
+#   scripts/test-shards.sh reads it. Everything else runs on ubuntu-latest, where capacity is plentiful.
+#   Keep the macOS set small: a macOS job that cannot get a runner cancels itself ("not acquired by Runner
+#   of type hosted") and turns ci-ok red with no test failing.
+# - Linux shards run SHARDS=8: Linux capacity is not the constraint, shorter shards give faster feedback.
+# - Setup (bash 5, fzf, Go, PyYAML, bats-core) is the local composite action .github/actions/bats-setup,
+#   which works on both runner OSes.
 # - The Go job runs on ubuntu: the broker tests have no darwin-specific code (peer_darwin.go is the only
 #   darwin file, no _test.go references GOOS). `GOOS=darwin go vet` catches darwin-only compile errors, and
-#   every macOS shard builds the broker natively. If a Go test turns out to be darwin-only, move `go` to macos-15.
+#   the macOS job builds the broker natively. If a Go test turns out to be darwin-only, move `go` to macos-15.
 # - Caching: setup-go caches the module + build cache (keyed on go.sum); setup-python caches pip. The broker
 #   BINARY is deliberately not cached: with a warm GOCACHE `go build` relinks in seconds, and always
 #   rebuilding removes the stale-binary failure class (broker.bats only builds when the binary is missing).
 # - No paths/paths-ignore filters: a required check must always report.
 # - The live state tree must never be touched: MOTHER_ROOT points at a path that must not exist and
-#   MOTHER_LIVE_ROOT is never set; each shard asserts ~/.mother and the guard path stay absent.
+#   MOTHER_LIVE_ROOT is never set; each job asserts ~/.mother and the guard path stay absent.
+# - workflow_dispatch has no inputs: the old `runner=ubuntu-latest` probe is redundant now that the shards
+#   run on Linux by default and the macOS set is chosen by tag.
 name: test
 
 on:
@@ -28,11 +38,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      runner:
-        description: "Runner for the bats shards (macos-15, or ubuntu-latest to probe a Linux run; not required)"
-        default: macos-15
-        type: string
 
 permissions:
   contents: read
@@ -45,7 +50,7 @@ concurrency:
 # a bare `wait` in a test (preview.bats, others) then waits for, so those tests hang to the ceiling and fail;
 # it also makes a nested `bats` hang (ci_shards.bats). Hangs are bounded by timeout-minutes instead.
 env:
-  SHARDS: 5
+  SHARDS: 8
   MOTHER_ROOT: /nonexistent-guard
   MOTHER_TEST_STRICT_SKIPS: "1"
   MOTHER_TEST_LANES: "1"
@@ -86,10 +91,11 @@ jobs:
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "shards=$SHARDS" >> "$GITHUB_OUTPUT"
 
+  # The Linux shards: every test file NOT tagged `# requires: macos`.
   bats:
     name: bats (${{ matrix.shard }}/${{ needs.shard-plan.outputs.shards }})
     needs: shard-plan
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -97,48 +103,7 @@ jobs:
         shard: ${{ fromJSON(needs.shard-plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
-      - name: Shard output dir
-        run: echo "MOTHER_TEST_OUT=$RUNNER_TEMP/bats-out" >> "$GITHUB_ENV"
-      # The runner's `bash` is /bin/bash 3.2.57; the suite (and the dev machine, where Homebrew's bash
-      # leads PATH) runs on bash 5, and several tests fail under 3.2 (nested quotes in $(...), etc.).
-      # fzf is needed by progress_flags.bats (otherwise a strict-mode skip).
-      - name: Homebrew bash and fzf
-        run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install bash fzf
-          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
-      # setup-go can't parse `.tool-versions` ("golang 1.26.0"): read the version ourselves.
-      - name: Go version from .tool-versions
-        id: gover
-        run: echo "version=$(awk '$1 == "golang" { print $2 }' plugins/mother/broker/.tool-versions)" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-go@v5
-        with:
-          go-version: ${{ steps.gover.outputs.version }}
-          cache-dependency-path: plugins/mother/broker/go.sum
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-          cache: pip
-          cache-dependency-path: plugins/mother/requirements-ci.txt
-      - name: Install PyYAML
-        run: pip install -r plugins/mother/requirements-ci.txt
-      - name: Install bats-core
-        run: |
-          git clone --depth 1 --branch v1.13.0 https://github.com/bats-core/bats-core "$RUNNER_TEMP/bats"
-          "$RUNNER_TEMP/bats/install.sh" "$HOME/.local"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Git defaults
-        run: git config --global init.defaultBranch main
-      - name: Tool versions
-        run: |
-          bash --version | head -1
-          bash -c '[ "${BASH_VERSINFO[0]}" -ge 5 ]' || { echo "::error::bash on PATH is not 5.x"; exit 1; }
-          fzf --version
-          bats --version
-          jq --version
-          python3 --version
-          python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
-          go version
-          git --version
+      - uses: ./.github/actions/bats-setup
       - name: Guard (before)
         run: |
           if [ -e "$HOME/.mother" ]; then echo "::error::$HOME/.mother exists before the run"; exit 1; fi
@@ -168,43 +133,46 @@ jobs:
           path: ${{ runner.temp }}/bats-out/timings.tsv
           if-no-files-found: warn
 
+  # The macOS set: only the files tagged `# requires: macos` (test-shards.sh macos). ONE job, so the account's
+  # shared hosted-macOS concurrency (5, also used by nostromo) is barely touched.
+  bats-macos:
+    name: bats (macOS)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/bats-setup
+      - name: Guard (before)
+        run: |
+          if [ -e "$HOME/.mother" ]; then echo "::error::$HOME/.mother exists before the run"; exit 1; fi
+      - name: Run the macOS set
+        run: ./plugins/mother/scripts/run-tests.sh --macos
+      - name: Guard (after)
+        if: always()
+        run: |
+          rc=0
+          if [ -e "$HOME/.mother" ]; then echo "::error::the run created $HOME/.mother"; rc=1; fi
+          if [ -e /nonexistent-guard ]; then echo "::error::the run created /nonexistent-guard (MOTHER_ROOT leaked into a code path)"; rc=1; fi
+          exit "$rc"
+      - name: Upload output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bats-macos
+          path: ${{ runner.temp }}/bats-out
+          if-no-files-found: warn
+
   # Cluster P1-5: the same lifecycle tests with MOTHER_DISPATCH_MODE=worker, so jobs run through mother-coord
   # and mother-worker instead of a forked supervisor. The file list lives in tests/worker-mode-files.txt.
   bats-worker-mode:
     name: bats (worker mode)
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       MOTHER_TEST_DISPATCH_MODE: worker
     steps:
       - uses: actions/checkout@v4
-      - name: Shard output dir
-        run: echo "MOTHER_TEST_OUT=$RUNNER_TEMP/bats-out" >> "$GITHUB_ENV"
-      - name: Homebrew bash and fzf
-        run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install bash fzf
-          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
-      - name: Go version from .tool-versions
-        id: gover
-        run: echo "version=$(awk '$1 == "golang" { print $2 }' plugins/mother/broker/.tool-versions)" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-go@v5
-        with:
-          go-version: ${{ steps.gover.outputs.version }}
-          cache-dependency-path: plugins/mother/broker/go.sum
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-          cache: pip
-          cache-dependency-path: plugins/mother/requirements-ci.txt
-      - name: Install PyYAML
-        run: pip install -r plugins/mother/requirements-ci.txt
-      - name: Install bats-core
-        run: |
-          git clone --depth 1 --branch v1.13.0 https://github.com/bats-core/bats-core "$RUNNER_TEMP/bats"
-          "$RUNNER_TEMP/bats/install.sh" "$HOME/.local"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Git defaults
-        run: git config --global init.defaultBranch main
+      - uses: ./.github/actions/bats-setup
       - name: Guard (before)
         run: |
           if [ -e "$HOME/.mother" ] || [ -e "$HOME/.mother-worker" ]; then echo "::error::~/.mother or ~/.mother-worker exists before the run"; exit 1; fi
@@ -234,7 +202,7 @@ jobs:
 
   ci-ok:
     name: ci-ok
-    needs: [go, shard-plan, bats, bats-worker-mode]
+    needs: [go, shard-plan, bats, bats-macos, bats-worker-mode]
     if: always()
     runs-on: ubuntu-latest
     steps:

@@ -8,6 +8,8 @@
 #                                     GOOS=darwin), go build, go test -count=1 (quarantined tests run separately).
 #   run-tests.sh --shard N/M          what a CI shard runs: rebuild the broker (a failed build fails the shard),
 #                                     then bats over `test-shards.sh pick N M`, one bats process per file.
+#   run-tests.sh --macos              what the macOS CI job runs: the files tagged `# requires: macos`
+#                                     (`test-shards.sh macos`), same per-file loop as --shard.
 #   run-tests.sh a.bats [b.bats ...]  targeted run: rebuild the broker, run just those files (no Go half).
 #                                     Other args in this mode are passed to every bats invocation.
 #   run-tests.sh [bats options]       anything else: Go half, then `bats <tests dir> [options]` as before.
@@ -350,6 +352,24 @@ mode_shard() { # <N/M>
     fi
 }
 
+mode_macos() {
+    local files f paths=()
+    _need_bats || exit 1
+    files="$("$SHARDS_SH" macos)" || exit 2
+    if ! _build_broker; then
+        echo "run-tests: broker build failed; failing the macOS set (never skipping)" >&2
+        exit 1
+    fi
+    for f in $files; do paths+=("$TESTS_DIR/$f"); done
+    echo "== bats macOS set: ${#paths[@]} files =="
+    if _run_files "${paths[@]}"; then
+        echo "macos: PASS"
+    else
+        echo "macos: FAIL"
+        exit 1
+    fi
+}
+
 mode_targeted() { # <files...> (BATS_EXTRA already filled)
     _need_bats || exit 1
     if ! _build_broker; then
@@ -396,6 +416,7 @@ main() {
         -h|--help) usage; return 0 ;;
         --go-only) mode_go_only; return $? ;;
         --shard) [ "$#" -ge 2 ] || die "--shard wants N/M"; mode_shard "$2"; return $? ;;
+        --macos) mode_macos; return $? ;;
         --shard=*) mode_shard "${1#--shard=}"; return $? ;;
         "") mode_all; return $? ;;
     esac

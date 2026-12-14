@@ -500,8 +500,9 @@ _ss_assert_equivalent() {
 
 # _ss_op <seq> <type> <data-json> — one hand-written outbox line.
 _ss_op() {
-    jq -nc --argjson seq "$1" --arg t "$2" --argjson data "$3" \
-        '{seq: $seq, t: $t, ts: "2026-11-08T12:00:00.000Z", data: $data}'
+    # data goes in on stdin: Linux caps a single argv element at 128 KB.
+    printf '%s' "$3" | jq -c --argjson seq "$1" --arg t "$2" \
+        '{seq: $seq, t: $t, ts: "2026-11-08T12:00:00.000Z", data: .}'
 }
 
 # ===========================================================================
@@ -1036,16 +1037,16 @@ _ss_go_list() {
     [ "$(jq -r '.state' "$SS_C/jobs/$id.json")" = "cancelled" ]
 }
 
-@test "kinds: wrongly typed or oversized values (worker_pid abc, attention x, gates 7, live_cost_usd -5, a 300 KB question) are refused; a valid op still applies" {
+@test "kinds: wrongly typed or oversized values (worker_pid abc, attention x, gates 7, live_cost_usd -5, a 20 KB question) are refused; a valid op still applies" {
     local id="kinds-1" ops="$BATS_TEST_TMPDIR/kinds.ndjson" big k
     _ss_seed_hand "$id"
-    big=$(head -c 307200 /dev/zero | tr '\0' 'q')
+    big=$(head -c 20000 /dev/zero | tr '\0' 'q')
     {
         _ss_op 1 job.set '{"set":{"worker_pid":"abc"},"del":[]}'
         _ss_op 2 job.set '{"set":{"attention":"x"},"del":[]}'
         _ss_op 3 job.set '{"set":{"gates":7},"del":[]}'
         _ss_op 4 job.set '{"set":{"live_cost_usd":-5},"del":[]}'
-        _ss_op 5 job.set "$(jq -nc --arg q "$big" '{set: {question: $q}, del: []}')"
+        _ss_op 5 job.set "$(printf '%s' "$big" | jq -Rsc '{set: {question: .}, del: []}')"
         _ss_op 6 job.set '{"set":{"activity":"has space"},"del":[]}'
         _ss_op 7 job.set '{"set":{"session_id":"a..b"},"del":[]}'
         _ss_op 8 job.set '{"set":{"started_at":""},"del":[]}'

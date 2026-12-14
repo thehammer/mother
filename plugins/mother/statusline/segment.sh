@@ -144,7 +144,7 @@ mother_segment() {
     fi
 
     local age
-    age=$(( $(date +%s) - $(stat -f %m "$cache" 2>/dev/null || echo 0) ))
+    age=$(( $(date +%s) - $(stat -c %Y "$cache" 2>/dev/null || stat -f %m "$cache" 2>/dev/null || echo 0) ))
     if [ "$age" -ge "$ttl" ]; then
         ( mother_statusline_refresh "$cache" >/dev/null 2>&1 ) &
     fi
