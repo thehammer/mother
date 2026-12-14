@@ -320,7 +320,7 @@ the bats result: with no args both halves run and the script prints `go: PASS|FA
 
 - **ThreatDown:** `broker.bats` and `contract.bats` run Python socket clients, which ThreatDown has flagged
   ("Reverse Shell via Python", and the alert emails other people). Prefer CI for those two files.
-- **Sharding:** CI runs `SHARDS` (workflow env, currently 5 = the macOS concurrency cap on the Free plan)
+- **Sharding:** CI runs `SHARDS` (workflow env, currently 4 = the macOS concurrency cap of 5 minus the worker-mode job)
   `bats` shards on `macos-15`. `scripts/test-shards.sh` assigns each top-level `tests/*.bats` file to a shard by
   greedy longest-processing-time over `tests/shard-weights.tsv` (per-file seconds); a file with no weight gets the
   median, so new test files are picked up automatically. The `shard-plan` job fails if a file is in no shard or two

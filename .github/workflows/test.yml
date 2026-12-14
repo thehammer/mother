@@ -9,9 +9,12 @@
 #
 # Design notes (see CLAUDE.md "Tests"):
 # - Shards run on macOS because the suite is macOS-first (BSD tools, launchd, osascript shims).
-#   macOS runners are capped at 5 concurrent jobs on Free/Pro/Team, so SHARDS=5 is the fastest
-#   configuration there (6-8 shards would run in two waves). Raise it only if the account's macOS
-#   concurrency is higher or the shards move to Linux (`workflow_dispatch` runner=ubuntu-latest probes that).
+#   macOS runners are capped at 5 concurrent jobs on Free/Pro/Team, and the bats-worker-mode job also
+#   takes a macOS slot, so SHARDS must be at most cap-1 = 4. With 5 shards a run asked for 6 macOS jobs and
+#   the sixth waited for a second wave; when GitHub's macOS pool was short, it was never assigned a runner and
+#   was cancelled after ~50-65 min ("The job was not acquired by Runner of type hosted even after multiple
+#   attempts"), failing ci-ok with no test failing. Raise it only if the account's macOS concurrency is
+#   higher or the shards move to Linux (`workflow_dispatch` runner=ubuntu-latest probes that).
 # - The Go job runs on ubuntu: the broker tests have no darwin-specific code (peer_darwin.go is the only
 #   darwin file, no _test.go references GOOS). `GOOS=darwin go vet` catches darwin-only compile errors, and
 #   every macOS shard builds the broker natively. If a Go test turns out to be darwin-only, move `go` to macos-15.
@@ -45,7 +48,7 @@ concurrency:
 # a bare `wait` in a test (preview.bats, others) then waits for, so those tests hang to the ceiling and fail;
 # it also makes a nested `bats` hang (ci_shards.bats). Hangs are bounded by timeout-minutes instead.
 env:
-  SHARDS: 5
+  SHARDS: 4
   MOTHER_ROOT: /nonexistent-guard
   MOTHER_TEST_STRICT_SKIPS: "1"
   MOTHER_TEST_LANES: "1"
@@ -90,7 +93,7 @@ jobs:
     name: bats (${{ matrix.shard }}/${{ needs.shard-plan.outputs.shards }})
     needs: shard-plan
     runs-on: ${{ inputs.runner || 'macos-15' }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
