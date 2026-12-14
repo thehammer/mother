@@ -1,4 +1,5 @@
 #!/usr/bin/env bats
+# requires: macos - Xcode DerivedData GC reads info.plist via PlistBuddy/plutil (macOS-only tools)
 # safe_rm.bats — the live-state deletion guard.
 #
 # Contract under test:
