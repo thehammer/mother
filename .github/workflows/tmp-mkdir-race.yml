@@ -1,0 +1,34 @@
+# TEMPORARY (mother#134 measurement). Remove before merge.
+name: tmp-mkdir-race
+on:
+  push:
+    branches: [fix/134-switch-with-lock-race]
+jobs:
+  race:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Which mkdir
+        run: |
+          cat /etc/os-release | head -3; ls -l "$(command -v mkdir)"; mkdir --version | head -2; bash --version | head -1
+      - name: Race two mkdirs of one path
+        run: |
+          d=$(mktemp -d); both=0; N=3000
+          for i in $(seq 1 $N); do
+            rm -f "$d/res"
+            ( mkdir "$d/L$i" 2>/dev/null && echo A >> "$d/res" ) &
+            ( mkdir "$d/L$i" 2>/dev/null && echo B >> "$d/res" ) &
+            wait
+            [ "$(wc -l < "$d/res" 2>/dev/null || echo 0)" -ge 2 ] && both=$((both+1))
+          done
+          echo "RACE mkdir both-succeeded=$both of $N"
+      - name: Race with the builtin noclobber create
+        run: |
+          d=$(mktemp -d); both=0; N=3000
+          for i in $(seq 1 $N); do
+            rm -f "$d/res"
+            ( set -C; : > "$d/F$i" 2>/dev/null && echo A >> "$d/res" ) &
+            ( set -C; : > "$d/F$i" 2>/dev/null && echo B >> "$d/res" ) &
+            wait
+            [ "$(wc -l < "$d/res" 2>/dev/null || echo 0)" -ge 2 ] && both=$((both+1))
+          done
+          echo "RACE noclobber both-succeeded=$both of $N"
