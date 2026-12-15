@@ -286,6 +286,8 @@ All good."
     assert_job_field "cap-default" '.adherence_pending' "false"
     assert_job_field "cap-default" '.needs_attention.reason' "adherence_loop_capped"
     assert_job_field_truthy "cap-default" '.needs_attention.note'
+    run jq -r '.needs_attention.note' "$JOBS_DIR/cap-default.json"
+    [[ "$output" == *"mother reconcile cap-default --pr-url $_PR_URL "* ]]
     assert_job_field_truthy "cap-default" '.needs_attention.since'
     [ "$(_count_events cap-default adherence_capped)" = "1" ]
     # The job itself is untouched: still succeeded, nothing requeued.

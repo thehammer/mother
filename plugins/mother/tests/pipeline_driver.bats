@@ -718,3 +718,58 @@ GH
     run jq -r '.pipeline.review_cycle' "$JOBS_DIR/open-1.json"
     [ "$output" = "1" ]
 }
+
+# ===========================================================================
+# gh calls in the review tick are bounded (a hung gh must not stall the loop)
+# ===========================================================================
+
+@test "gh hang continue: hanging gh pr view is bounded and the cycle continues" {
+    _make_review_job "hang-view" '.pr_url = "https://github.com/fake/repo/pull/3"'
+    export MOCK_CLAUDE_STDOUT="$(_cody_finding_stdout)"
+    export MOTHER_GH_TIMEOUT=1
+
+    cat > "$_MOCK_BIN/gh" <<'GH'
+#!/usr/bin/env bash
+# Hang only the runner's own bounded lookups (--json state/headRefOid); the
+# reviewer's unbounded `gh pr view --comments` in bin/mother is out of scope.
+if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" != "" ] && [ "$4" = "--json" ]; then
+    exec sleep 30
+fi
+exit 0
+GH
+    chmod +x "$_MOCK_BIN/gh"
+
+    local start=$SECONDS
+    _driver_tick
+    [ "$status" -eq 0 ]
+    [ $((SECONDS - start)) -lt 20 ]
+
+    run jq -r '.state' "$JOBS_DIR/hang-view.json"
+    [ "$output" = "ready" ]
+    run jq -r '.pipeline.review_cycle' "$JOBS_DIR/hang-view.json"
+    [ "$output" = "1" ]
+}
+
+@test "gh hang ship: hanging gh pr comment is bounded and the job still ships" {
+    _make_review_job "hang-comment" '.pr_url = "https://github.com/fake/repo/pull/4"'
+    export MOCK_CLAUDE_STDOUT="$(_human_advisory_stdout)"
+    export MOTHER_GH_TIMEOUT=1
+
+    cat > "$_MOCK_BIN/gh" <<'GH'
+#!/usr/bin/env bash
+if [ "$1" = "pr" ] && [ "$2" = "comment" ]; then
+    exec sleep 30
+fi
+exit 0
+GH
+    chmod +x "$_MOCK_BIN/gh"
+
+    local start=$SECONDS
+    _driver_tick
+    [ "$status" -eq 0 ]
+    [ $((SECONDS - start)) -lt 20 ]
+
+    run jq -r '.state' "$JOBS_DIR/hang-comment.json"
+    [ "$output" = "succeeded" ]
+    assert_event_kind "hang-comment" "pipeline_shipped"
+}

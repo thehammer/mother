@@ -119,6 +119,11 @@ MOTHER_ADHERENCE_ENABLED="${MOTHER_ADHERENCE_ENABLED:-1}"
 # Max adherence review spawns per job per PR head SHA before the runner stops
 # and raises a needs-attention item instead (loop guard; see _run_adherence_pending).
 MOTHER_ADHERENCE_MAX_RUNS_PER_SHA="${MOTHER_ADHERENCE_MAX_RUNS_PER_SHA:-3}"
+# Backstop on one whole `mother adherence-review`: rate-limit waits (up to ~900s) plus the LLM run can
+# legitimately take ~25 min, so 2400s leaves margin; it exists only to catch a truly hung review.
+MOTHER_ADHERENCE_REVIEW_TIMEOUT="${MOTHER_ADHERENCE_REVIEW_TIMEOUT:-2400}"
+# Consecutive backstop timeouts (not counted as runs) before the job is flagged instead of retried.
+MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS="${MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS:-5}"
 MOTHER_BROKER_ENABLED="${MOTHER_BROKER_ENABLED:-1}"
 MOTHER_PIPELINE_ENABLED="${MOTHER_PIPELINE_ENABLED:-1}"
 MOTHER_PIPELINE_CYCLE_CAP="${MOTHER_PIPELINE_CYCLE_CAP:-3}"
@@ -2405,6 +2410,19 @@ _auto_escalate_failed() {
 
 _ADHERENCE_LOCK="$RUNNER_DIR/adherence-review.lockdir"
 
+# _gh_pr_field <pr_url> <json_field> — echoes the field's value (whitespace-trimmed),
+# or nothing on any gh error, timeout (MOTHER_GH_TIMEOUT, default 10s) or mktemp
+# failure. Always returns 0. A hung gh must never stall the single-threaded tick loop.
+_gh_pr_field() {
+    local url="$1" field="$2" out val=""
+    out=$(mktemp "${TMPDIR:-/tmp}/mother-ghpr.XXXXXX") || return 0
+    if GH_PAGER= PAGER=cat _bounded_run "${MOTHER_GH_TIMEOUT:-10}" "$out" gh pr view "$url" --json "$field" -q ".$field"; then
+        val=$(tr -d '[:space:]' < "$out")
+    fi
+    rm -f "$out"
+    printf '%s' "$val"
+}
+
 # _adherence_wave_owned <job-file> — true while the job's review wave is
 # running, or after its findings were overridden by the operator. A wave that
 # shipped needs no exception: it passed adherence on the head it presented,
@@ -2437,7 +2455,9 @@ _run_adherence_pending() {
         # A job the loop guard capped stays out until the operator acts
         # (retry/escalate/reconcile clear the flag); otherwise it would be
         # re-marked pending and re-capped on every tick.
-        [ "$(jq -r '((.needs_attention | objects | .reason) // "")' "$f" 2>/dev/null)" = "adherence_loop_capped" ] && continue
+        case "$(jq -r '((.needs_attention | objects | .reason) // "")' "$f" 2>/dev/null)" in
+            adherence_loop_capped|adherence_timeout_capped) continue ;;
+        esac
         # Gates run before adherence; a job whose blocking gates are red is
         # never reviewed (HC-08; enforce jobs can't reach succeeded red anyway).
         [ "$(jq -r '.gates.status // ""' "$f" 2>/dev/null)" = "failed" ] && continue
@@ -2485,8 +2505,7 @@ _run_adherence_pending() {
             adherence_pr_url=$(jq -r '.pr_url // empty' "$f" 2>/dev/null) || adherence_pr_url=""
             adherence_pr_state=""
             if [ -n "$adherence_pr_url" ] && command -v gh >/dev/null 2>&1; then
-                adherence_pr_state=$(gh pr view "$adherence_pr_url" --json state -q .state 2>/dev/null) \
-                    || adherence_pr_state=""
+                adherence_pr_state=$(_gh_pr_field "$adherence_pr_url" state)
             fi
             if [ "$adherence_pr_state" = "MERGED" ]; then
                 _log "pipeline: $id: PR already merged ($adherence_pr_url) — skipping adherence review, not re-queuing rework onto a dead branch"
@@ -2514,7 +2533,7 @@ _run_adherence_pending() {
             local head_sha reviewed_sha sha_runs adherence_status_now
             head_sha=""
             if [ -n "$adherence_pr_url" ] && command -v gh >/dev/null 2>&1; then
-                head_sha=$(gh pr view "$adherence_pr_url" --json headRefOid -q .headRefOid 2>/dev/null) || head_sha=""
+                head_sha=$(_gh_pr_field "$adherence_pr_url" headRefOid)
             fi
             [ -n "$head_sha" ] || head_sha="unknown"
             reviewed_sha=$(jq -r '.adherence_reviewed_sha // ""' "$f" 2>/dev/null)
@@ -2530,6 +2549,21 @@ _run_adherence_pending() {
                 break
             fi
 
+            local prev_sha_runs="$sha_runs" timeouts_now
+            timeouts_now=$(jq -r '.adherence_consecutive_timeouts // 0' "$f" 2>/dev/null)
+            if [ "$timeouts_now" -ge "$MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS" ]; then
+                _job_update "$id" \
+                    '.adherence_pending = false
+                    | .needs_attention = {reason: "adherence_timeout_capped",
+                        note: ("adherence review hit the " + ($cap | tostring) + "s backstop timeout " + ($n | tostring) + " times in a row; not re-running. Review the PR by hand, then run `mother reconcile " + $id + " --pr-url " + $pr + " --yes` to clear the cap and allow a fresh review, or ignore."),
+                        since: $now}' \
+                    --argjson cap "${MOTHER_ADHERENCE_REVIEW_TIMEOUT}" --argjson n "$timeouts_now" --arg id "$id" --arg pr "$adherence_pr_url" --arg now "$(_iso_now)" || true
+                _append_event "$id" "adherence_capped" \
+                    "$(jq -nc --arg sha "$head_sha" --argjson n "$timeouts_now" '{head_sha: $sha, reason: "consecutive_timeouts", consecutive_timeouts: $n}')"
+                _log "adherence: $id: $timeouts_now consecutive review timeouts — flagged for attention"
+                break
+            fi
+
             if [ "$head_sha" = "$reviewed_sha" ]; then
                 sha_runs=$((sha_runs + 1))
             else
@@ -2540,9 +2574,9 @@ _run_adherence_pending() {
                 _job_update "$id" \
                     '.adherence_pending = false
                     | .needs_attention = {reason: "adherence_loop_capped",
-                        note: ("adherence review ran " + ($cap | tostring) + " times on head " + $sha + " without settling; not re-running. Review the PR by hand, then `mother retry` or ignore."),
+                        note: ("adherence review ran " + ($cap | tostring) + " times on head " + $sha + " without settling; not re-running. Review the PR by hand, then run `mother reconcile " + $id + " --pr-url " + $pr + " --yes` to clear the cap and allow a fresh review, or ignore."),
                         since: $now}' \
-                    --argjson cap "$MOTHER_ADHERENCE_MAX_RUNS_PER_SHA" --arg sha "$head_sha" --arg now "$(_iso_now)" || true
+                    --argjson cap "$MOTHER_ADHERENCE_MAX_RUNS_PER_SHA" --arg sha "$head_sha" --arg id "$id" --arg pr "$adherence_pr_url" --arg now "$(_iso_now)" || true
                 _append_event "$id" "adherence_capped" \
                     "$(jq -nc --arg sha "$head_sha" --argjson cap "$MOTHER_ADHERENCE_MAX_RUNS_PER_SHA" \
                         '{head_sha: $sha, cap: $cap}')"
@@ -2561,8 +2595,26 @@ _run_adherence_pending() {
             # skipping the failed_first requeue below. Use PIPESTATUS instead of
             # relying on the pipeline's own exit status (bash 3.2-compatible;
             # macOS ships 3.2.57 per repo convention).
-            "$MOTHER_BIN_DIR/mother" adherence-review "$id" 2>&1 | while read -r line; do _log "adherence: $line"; done
-            local review_rc=${PIPESTATUS[0]}
+            # Backstop: the review runs an LLM and its own gh calls; bound the whole thing so a
+            # hang can never freeze this single-threaded loop. 137 (watchdog kill) = inconclusive
+            # (rc 2): the job is left as it is and retried on a later tick. The review's stderr is
+            # folded into stdout by the inner `sh` (same pid, via exec) so nothing is lost.
+            local review_out review_rc=0
+            review_out=$(mktemp "${TMPDIR:-/tmp}/mother-adherence.XXXXXX")
+            _bounded_run "${MOTHER_ADHERENCE_REVIEW_TIMEOUT}" "$review_out" \
+                sh -c 'exec "$@" 2>&1' sh "$MOTHER_BIN_DIR/mother" adherence-review "$id" || review_rc=$?
+            while read -r line; do _log "adherence: $line"; done < "$review_out"
+            rm -f "$review_out"
+            if [ "$review_rc" -eq 137 ]; then
+                _log "adherence review for $id timed out after ${MOTHER_ADHERENCE_REVIEW_TIMEOUT}s (MOTHER_ADHERENCE_REVIEW_TIMEOUT) — inconclusive"
+                review_rc=2
+                # A timeout is inconclusive: give back the attempt it used, and count it separately.
+                _job_update "$id" '.adherence_reviewed_sha = $rsha | .adherence_sha_runs = $runs
+                    | .adherence_consecutive_timeouts = ((.adherence_consecutive_timeouts // 0) + 1)' \
+                    --arg rsha "$reviewed_sha" --argjson runs "$prev_sha_runs" || true
+            elif [ "$review_rc" -eq 0 ] || [ "$review_rc" -eq 1 ]; then
+                _job_update "$id" '.adherence_consecutive_timeouts = 0' || true
+            fi
             if [ "$review_rc" -eq 0 ]; then
                 _log "adherence review passed for $id"
             elif [ "$review_rc" -eq 1 ]; then
@@ -2804,10 +2856,9 @@ _run_pipeline_review() {
                     local adv_body
                     adv_body=$(printf '%s' "$advisories" \
                         | jq -r '.[] | "- [\(.severity)] \(.summary)"' 2>/dev/null) || adv_body=""
-                    gh pr comment "$pr_url" \
+                    GH_PAGER= PAGER=cat _bounded_run "${MOTHER_GH_TIMEOUT:-10}" - gh pr comment "$pr_url" \
                         --body "$(printf '## Pipeline Advisory Findings\n\n%s' "$adv_body")" \
-                        2>/dev/null \
-                        || _log "pipeline: $id: advisory PR comment failed (best-effort, ignored)"
+                        || _log "pipeline: $id: advisory PR comment failed or timed out (best-effort, ignored)"
                 fi
             fi
             ;;
@@ -2828,8 +2879,7 @@ _run_pipeline_review() {
             pr_url_check=$(jq -r '.pr_url // empty' "$jf" 2>/dev/null) || pr_url_check=""
             pr_state=""
             if [ -n "$pr_url_check" ] && command -v gh >/dev/null 2>&1; then
-                pr_state=$(gh pr view "$pr_url_check" --json state -q .state 2>/dev/null) \
-                    || pr_state=""
+                pr_state=$(_gh_pr_field "$pr_url_check" state)
             fi
             if [ "$pr_state" = "MERGED" ]; then
                 _log "pipeline: $id: PR already merged ($pr_url_check) — not continuing cycle, blocking for human"

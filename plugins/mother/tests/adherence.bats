@@ -622,3 +622,293 @@ GH
     [ "$output" = "cody_rework" ]
     assert_event_kind "job-loop-open" "adherence_rework_kicked"
 }
+
+# A hung `gh` (network stall, auth prompt) must not freeze the single-threaded
+# tick loop: the PR-state and head-SHA lookups are bounded and fail open.
+@test "adherence loop: hanging gh pr view is bounded by MOTHER_GH_TIMEOUT and fails open" {
+    _make_succeeded_job "job-gh-hang"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_GH_TIMEOUT=1
+
+    cat > "$_MOCK_BIN/gh" <<'GH'
+#!/usr/bin/env bash
+# Hang only the runner's own bounded lookups (--json state/headRefOid); the
+# reviewer's unbounded `gh pr view --comments` in bin/mother is out of scope.
+if [ "$1" = "pr" ] && [ "$2" = "view" ] && [ "$3" != "" ] && [ "$4" = "--json" ]; then
+    exec sleep 30
+fi
+exit 0
+GH
+    chmod +x "$_MOCK_BIN/gh"
+
+    local start=$SECONDS
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    # Two bounded lookups at 1s each; well under the 30s hang.
+    [ $((SECONDS - start)) -lt 20 ]
+
+    # Fails open: review ran, sha recorded as unknown.
+    run jq -r '.adherence_reviewed_sha' "$JOBS_DIR/job-gh-hang.json"
+    [ "$output" = "unknown" ]
+    run jq -r '.adherence_pending' "$JOBS_DIR/job-gh-hang.json"
+    [ "$output" = "false" ]
+}
+
+# ---------------------------------------------------------------------------
+# `mother adherence-review` bounds every gh call: a hang is inconclusive (rc 2),
+# never a pass or fail verdict.
+
+# _gh_hang_on <subcommand> [flag] — mock gh that hangs only on `gh pr <subcommand> <url> [flag]`.
+_gh_hang_on() {
+    cat > "$_MOCK_BIN/gh" <<GH
+#!/usr/bin/env bash
+if [ "\$2" = "$1" ] && [ "\${4:-}" = "${2:-}" ]; then exec sleep 30; fi
+echo "(mock gh output)"
+exit 0
+GH
+    chmod +x "$_MOCK_BIN/gh"
+}
+
+@test "adherence-review: hung 'gh pr view --comments' is bounded and inconclusive (rc 2)" {
+    _make_succeeded_job "job-hang-comments"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_GH_TIMEOUT=1
+    _gh_hang_on view --comments
+    local start=$SECONDS
+    run mother adherence-review "job-hang-comments"
+    [ "$status" -eq 2 ]
+    [ $((SECONDS - start)) -lt 20 ]
+    [[ "$output" == *"gh call timed out"*"gh pr view --comments"* ]]
+    run jq -r '.adherence_status // "none"' "$JOBS_DIR/job-hang-comments.json"
+    [ "$output" = "none" ]
+}
+
+@test "adherence-review: hung 'gh pr diff' is bounded and inconclusive (rc 2)" {
+    _make_succeeded_job "job-hang-diff"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_GH_DIFF_TIMEOUT=1
+    _gh_hang_on diff
+    local start=$SECONDS
+    run mother adherence-review "job-hang-diff"
+    [ "$status" -eq 2 ]
+    [ $((SECONDS - start)) -lt 20 ]
+    [[ "$output" == *"gh call timed out"*"gh pr diff"* ]]
+    run jq -r '.adherence_status // "none"' "$JOBS_DIR/job-hang-diff.json"
+    [ "$output" = "none" ]
+}
+
+@test "adherence-review: hung 'gh pr checks' is bounded and inconclusive (rc 2)" {
+    _make_succeeded_job "job-hang-checks"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_GH_TIMEOUT=1
+    _gh_hang_on checks
+    local start=$SECONDS
+    run mother adherence-review "job-hang-checks"
+    [ "$status" -eq 2 ]
+    [ $((SECONDS - start)) -lt 20 ]
+    [[ "$output" == *"gh call timed out"*"gh pr checks"* ]]
+    run jq -r '.adherence_status // "none"' "$JOBS_DIR/job-hang-checks.json"
+    [ "$output" = "none" ]
+}
+
+@test "adherence loop: hung review is cut off by MOTHER_ADHERENCE_REVIEW_TIMEOUT, job left as is" {
+    _make_succeeded_job "job-review-hang"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_ADHERENCE_REVIEW_TIMEOUT=2
+    # Runner's own lookups (--json) answer at once; the review's `pr diff` hangs
+    # far longer than the backstop (its own bound is left generous on purpose).
+    export MOTHER_GH_DIFF_TIMEOUT=60
+    cat > "$_MOCK_BIN/gh" <<'GH'
+#!/usr/bin/env bash
+if [ "$2" = "diff" ]; then exec sleep 30; fi
+echo "(mock gh output)"
+exit 0
+GH
+    chmod +x "$_MOCK_BIN/gh"
+
+    local start=$SECONDS
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    [ $((SECONDS - start)) -lt 25 ]
+
+    run jq -r '.state' "$JOBS_DIR/job-review-hang.json"
+    [ "$output" = "succeeded" ]
+    run jq -r '.adherence_status // "none"' "$JOBS_DIR/job-review-hang.json"
+    [ "$output" = "none" ]
+}
+
+# ---------------------------------------------------------------------------
+# Backstop: process-tree kill and attempt accounting.
+
+# Mock gh: --json lookups answer a head sha at once; `pr diff` spawns a grandchild
+# `sleep 120.<marker>` and hangs. Marker is unique per test so pgrep -f only sees our tree.
+_gh_hang_with_grandchild() {
+    _MARK="$RANDOM$RANDOM"
+    cat > "$_MOCK_BIN/gh" <<GH
+#!/usr/bin/env bash
+if [ "\$4" = "--json" ]; then echo "sha-abc"; exit 0; fi
+if [ "\$2" = "diff" ]; then sleep 120.$_MARK & wait; fi
+echo "(mock gh output)"
+exit 0
+GH
+    chmod +x "$_MOCK_BIN/gh"
+}
+
+# Test cleanup of anything that survived (exact pids found via the unique marker only).
+_reap_marker() {
+    local p
+    for p in $(pgrep -f "sleep 120.$_MARK" 2>/dev/null); do kill -KILL "$p" 2>/dev/null || true; done
+}
+
+@test "adherence loop: backstop timeout kills the whole review tree (no orphaned grandchild)" {
+    _make_succeeded_job "job-tree"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_ADHERENCE_REVIEW_TIMEOUT=3
+    export MOTHER_BOUNDED_KILL_GRACE_S=1
+    export MOTHER_GH_DIFF_TIMEOUT=100
+    _gh_hang_with_grandchild
+
+    local start=$SECONDS
+    run mother-runner --adherence-tick
+    local rc=$status
+    sleep 1
+    local leftover; leftover=$(pgrep -f "sleep 120.$_MARK" 2>/dev/null || true)
+    _reap_marker
+    [ "$rc" -eq 0 ]
+    [ $((SECONDS - start)) -lt 40 ]
+    [ -z "$leftover" ]
+}
+
+@test "adherence loop: a backstop timeout does not consume an attempt; a conclusive result does" {
+    _make_succeeded_job "job-acct"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_ADHERENCE_REVIEW_TIMEOUT=2
+    export MOTHER_BOUNDED_KILL_GRACE_S=1
+    export MOTHER_GH_DIFF_TIMEOUT=100
+    _gh_hang_with_grandchild
+
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    _reap_marker
+    run jq -r '.adherence_sha_runs // 0' "$JOBS_DIR/job-acct.json"
+    [ "$output" = "0" ]
+    run jq -r '.adherence_consecutive_timeouts' "$JOBS_DIR/job-acct.json"
+    [ "$output" = "1" ]
+    run jq -r '.adherence_pending' "$JOBS_DIR/job-acct.json"
+    [ "$output" = "true" ]
+
+    # A conclusive review now (generous backstop): the run counts and the timeout streak resets.
+    export MOTHER_ADHERENCE_REVIEW_TIMEOUT=60
+    cat > "$_MOCK_BIN/gh" <<'GH'
+#!/usr/bin/env bash
+if [ "$4" = "--json" ]; then echo "sha-abc"; exit 0; fi
+echo "(mock gh output)"
+exit 0
+GH
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    run jq -r '.adherence_sha_runs' "$JOBS_DIR/job-acct.json"
+    [ "$output" = "1" ]
+    run jq -r '.adherence_consecutive_timeouts' "$JOBS_DIR/job-acct.json"
+    [ "$output" = "0" ]
+    run jq -r '.adherence_status' "$JOBS_DIR/job-acct.json"
+    [ "$output" = "passed" ]
+}
+
+@test "adherence loop: consecutive backstop timeouts hit the cap and flag the job" {
+    _make_succeeded_job "job-tcap"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_ADHERENCE_REVIEW_TIMEOUT=2
+    export MOTHER_BOUNDED_KILL_GRACE_S=1
+    export MOTHER_GH_DIFF_TIMEOUT=100
+    export MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS=2
+    _gh_hang_with_grandchild
+
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    run jq -r '.needs_attention.reason // "none"' "$JOBS_DIR/job-tcap.json"
+    [ "$output" = "none" ]
+
+    run mother-runner --adherence-tick   # third tick: streak == cap, no new review
+    [ "$status" -eq 0 ]
+    _reap_marker
+    run jq -r '.needs_attention.reason' "$JOBS_DIR/job-tcap.json"
+    [ "$output" = "adherence_timeout_capped" ]
+    run jq -r '.needs_attention.note' "$JOBS_DIR/job-tcap.json"
+    local own_pr; own_pr=$(jq -r '.pr_url' "$JOBS_DIR/job-tcap.json")
+    [ -n "$own_pr" ]
+    [[ "$output" == *"mother reconcile job-tcap --pr-url $own_pr "* ]]
+    run jq -r '.adherence_pending' "$JOBS_DIR/job-tcap.json"
+    [ "$output" = "false" ]
+    run jq -r '.adherence_sha_runs // 0' "$JOBS_DIR/job-tcap.json"
+    [ "$output" = "0" ]
+    assert_event_kind "job-tcap" "adherence_capped"
+
+    # Further ticks past the cap neither re-mark the job nor re-fire the cap.
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    _reap_marker
+    run jq -r '.adherence_pending' "$JOBS_DIR/job-tcap.json"
+    [ "$output" = "false" ]
+    [ "$(grep -c '"adherence_capped"' "$EVENTS_DIR/job-tcap.jsonl")" = "1" ]
+}
+
+@test "adherence loop: the hinted mother reconcile command clears the timeout cap and a review can run again" {
+    _make_succeeded_job "job-trec"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS=2
+    jq '.adherence_consecutive_timeouts = 2' "$JOBS_DIR/job-trec.json" > "$JOBS_DIR/t.json" && mv "$JOBS_DIR/t.json" "$JOBS_DIR/job-trec.json"
+
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    run jq -r '.needs_attention.reason' "$JOBS_DIR/job-trec.json"
+    [ "$output" = "adherence_timeout_capped" ]
+    run jq -r '.needs_attention.note' "$JOBS_DIR/job-trec.json"
+    [[ "$output" == *"mother reconcile job-trec --pr-url https://github.com/Carefeed/test/pull/42 --yes"* ]]
+
+    run mother reconcile job-trec --pr-url https://github.com/Carefeed/test/pull/42 --yes
+    [ "$status" -eq 0 ]
+    run jq -r '(.needs_attention.reason // "none") + " " + (.adherence_consecutive_timeouts | tostring)' "$JOBS_DIR/job-trec.json"
+    [ "$output" = "none 0" ]
+
+    cat > "$_MOCK_BIN/gh" <<'GH'
+#!/usr/bin/env bash
+if [ "$4" = "--json" ]; then echo "sha-abc"; exit 0; fi
+echo "(mock gh output)"
+exit 0
+GH
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    run jq -r '.adherence_status' "$JOBS_DIR/job-trec.json"
+    [ "$output" = "passed" ]
+}
+
+@test "review-phase: hung 'gh pr view --comments' is bounded and inconclusive (rc 2)" {
+    export TEST_REPO_DIR
+    TEST_REPO_DIR="$(mktemp -d)"
+    (
+        cd "$TEST_REPO_DIR"
+        git init -b main 2>/dev/null || git init
+        git config user.email "test@example.com"
+        git config user.name "Test"
+        echo "# repo" > README.md
+        git add . && git commit -m init
+    ) >/dev/null 2>&1
+    make_pipeline_job "rp-hang" "cody" '.pr_url = "https://github.com/Carefeed/test/pull/42"'
+    jq '.state = "succeeded"' "$JOBS_DIR/rp-hang.json" > "$JOBS_DIR/rp-hang.json.new" \
+        && mv "$JOBS_DIR/rp-hang.json.new" "$JOBS_DIR/rp-hang.json"
+    export MOCK_CLAUDE_STDOUT=$'```findings\n[]\n```'
+    export MOTHER_GH_TIMEOUT=1
+    _gh_hang_on view --comments
+
+    local start=$SECONDS
+    run mother review-phase "rp-hang" --reviewer archie
+    rm -rf "$TEST_REPO_DIR"
+    [ "$status" -eq 2 ]
+    [ $((SECONDS - start)) -lt 20 ]
+    [[ "$output" == *"gh call timed out"*"gh pr view --comments"* ]]
+}
