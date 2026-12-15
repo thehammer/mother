@@ -836,6 +836,10 @@ GH
     _reap_marker
     run jq -r '.needs_attention.reason' "$JOBS_DIR/job-tcap.json"
     [ "$output" = "adherence_timeout_capped" ]
+    run jq -r '.needs_attention.note' "$JOBS_DIR/job-tcap.json"
+    local own_pr; own_pr=$(jq -r '.pr_url' "$JOBS_DIR/job-tcap.json")
+    [ -n "$own_pr" ]
+    [[ "$output" == *"mother reconcile job-tcap --pr-url $own_pr "* ]]
     run jq -r '.adherence_pending' "$JOBS_DIR/job-tcap.json"
     [ "$output" = "false" ]
     run jq -r '.adherence_sha_runs // 0' "$JOBS_DIR/job-tcap.json"

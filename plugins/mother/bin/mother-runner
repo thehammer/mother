@@ -2557,7 +2557,7 @@ _run_adherence_pending() {
                     | .needs_attention = {reason: "adherence_timeout_capped",
                         note: ("adherence review hit the " + ($cap | tostring) + "s backstop timeout " + ($n | tostring) + " times in a row; not re-running. Review the PR by hand, then run `mother reconcile " + $id + " --pr-url " + $pr + " --yes` to clear the cap and allow a fresh review, or ignore."),
                         since: $now}' \
-                    --argjson cap "${MOTHER_ADHERENCE_REVIEW_TIMEOUT}" --argjson n "$timeouts_now" --arg id "$id" --arg pr "$pr" --arg now "$(_iso_now)" || true
+                    --argjson cap "${MOTHER_ADHERENCE_REVIEW_TIMEOUT}" --argjson n "$timeouts_now" --arg id "$id" --arg pr "$adherence_pr_url" --arg now "$(_iso_now)" || true
                 _append_event "$id" "adherence_capped" \
                     "$(jq -nc --arg sha "$head_sha" --argjson n "$timeouts_now" '{head_sha: $sha, reason: "consecutive_timeouts", consecutive_timeouts: $n}')"
                 _log "adherence: $id: $timeouts_now consecutive review timeouts — flagged for attention"
@@ -2576,7 +2576,7 @@ _run_adherence_pending() {
                     | .needs_attention = {reason: "adherence_loop_capped",
                         note: ("adherence review ran " + ($cap | tostring) + " times on head " + $sha + " without settling; not re-running. Review the PR by hand, then run `mother reconcile " + $id + " --pr-url " + $pr + " --yes` to clear the cap and allow a fresh review, or ignore."),
                         since: $now}' \
-                    --argjson cap "$MOTHER_ADHERENCE_MAX_RUNS_PER_SHA" --arg sha "$head_sha" --arg now "$(_iso_now)" || true
+                    --argjson cap "$MOTHER_ADHERENCE_MAX_RUNS_PER_SHA" --arg sha "$head_sha" --arg id "$id" --arg pr "$adherence_pr_url" --arg now "$(_iso_now)" || true
                 _append_event "$id" "adherence_capped" \
                     "$(jq -nc --arg sha "$head_sha" --argjson cap "$MOTHER_ADHERENCE_MAX_RUNS_PER_SHA" \
                         '{head_sha: $sha, cap: $cap}')"
