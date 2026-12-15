@@ -124,13 +124,12 @@ _atomic_write() {
 # _bounded_run <timeout_secs> <stdout_file|-> <external-cmd> [args...]
 # Runs an EXTERNAL command with a wall-clock bound, using the same
 # background-race watchdog idiom as `_docker_reachable` (lib/teardown.sh) and
-# `_maybe_archive` (bin/mother-runner): race the command against a
-# `sleep N; kill -9`. The command is `exec`'d inside the background subshell,
-# so the watchdog kills exactly that one pid. It does NOT signal a process
-# group: any child the command itself spawned (a pager, credential helper, a
-# script's subprocess) survives and is orphaned. Callers must therefore pass a
-# command that does not fork long-lived children (e.g. set GH_PAGER=/PAGER=cat
-# for gh) and it must be an executable, not a shell function. stdout goes to
+# `_maybe_archive` (bin/mother-runner): race the command against a watchdog.
+# The command is `exec`'d inside the background subshell. When the watchdog
+# fires it kills the command's whole process tree (descendants found with a
+# recursive `pgrep -P`): TERM (root first), MOTHER_BOUNDED_KILL_GRACE_S (default 2s) of
+# grace, then KILL, so a hung `claude`/`gh` child is not orphaned. The command
+# must be an executable, not a shell function. stdout goes to
 # <stdout_file> (or is discarded with "-"); stderr is discarded. Returns the
 # command's exit status, or 137 when the watchdog killed it. Callers that must
 # never stall a single-threaded loop (notifier transports, `gh` polls) go
@@ -138,15 +137,42 @@ _atomic_write() {
 _bounded_run() {
     local secs="$1" out="$2"; shift 2
     [ "$out" = "-" ] && out=/dev/null
+    local flag; flag=$(mktemp "${TMPDIR:-/tmp}/mother-bounded.XXXXXX") || return 1
+    rm -f "$flag"
     ( exec "$@" >"$out" 2>/dev/null </dev/null 3>&- ) &
     local pid=$!
-    ( sleep "$secs"; kill -9 "$pid" 2>/dev/null ) >/dev/null 2>&1 3>&- &
+    # Watchdog: on expiry kill the whole process tree (same `pgrep -P` walk as _ca_gh_bounded in
+    # lib/coord_apply.sh, but recursive): TERM the descendants, a short grace, then KILL everything.
+    # The caller maps a fired watchdog to 137 regardless of how the root died.
+    ( sleep "$secs"; : > "$flag"
+      kids=$(_descendant_pids "$pid")
+      kill -TERM "$pid" 2>/dev/null   # root first: killing a child first would let the root carry on past the hang
+      for k in $kids; do kill -TERM "$k" 2>/dev/null; done
+      sleep "${MOTHER_BOUNDED_KILL_GRACE_S:-2}"
+      kids="$kids $(_descendant_pids "$pid")"
+      for k in $kids; do kill -KILL "$k" 2>/dev/null; done
+      kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 3>&- &
     local wd=$!
     local rc=0
     wait "$pid" 2>/dev/null || rc=$?
+    if [ -e "$flag" ]; then
+        wait "$wd" 2>/dev/null   # let the watchdog finish reaping the tree
+        rm -f "$flag"
+        return 137
+    fi
     kill "$wd" 2>/dev/null
     wait "$wd" 2>/dev/null
     return "$rc"
+}
+
+# _descendant_pids <pid> — every descendant pid (children first, depth-first), one per line. pgrep -P exists on
+# macOS and Linux.
+_descendant_pids() {
+    local kid
+    for kid in $(pgrep -P "$1" 2>/dev/null); do
+        _descendant_pids "$kid"
+        echo "$kid"
+    done
 }
 
 # Portable mkdir-based mutex (macOS lacks flock).

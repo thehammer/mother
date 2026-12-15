@@ -119,6 +119,11 @@ MOTHER_ADHERENCE_ENABLED="${MOTHER_ADHERENCE_ENABLED:-1}"
 # Max adherence review spawns per job per PR head SHA before the runner stops
 # and raises a needs-attention item instead (loop guard; see _run_adherence_pending).
 MOTHER_ADHERENCE_MAX_RUNS_PER_SHA="${MOTHER_ADHERENCE_MAX_RUNS_PER_SHA:-3}"
+# Backstop on one whole `mother adherence-review`: rate-limit waits (up to ~900s) plus the LLM run can
+# legitimately take ~25 min, so 2400s leaves margin; it exists only to catch a truly hung review.
+MOTHER_ADHERENCE_REVIEW_TIMEOUT="${MOTHER_ADHERENCE_REVIEW_TIMEOUT:-2400}"
+# Consecutive backstop timeouts (not counted as runs) before the job is flagged instead of retried.
+MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS="${MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS:-5}"
 MOTHER_BROKER_ENABLED="${MOTHER_BROKER_ENABLED:-1}"
 MOTHER_PIPELINE_ENABLED="${MOTHER_PIPELINE_ENABLED:-1}"
 MOTHER_PIPELINE_CYCLE_CAP="${MOTHER_PIPELINE_CYCLE_CAP:-3}"
@@ -2411,7 +2416,7 @@ _ADHERENCE_LOCK="$RUNNER_DIR/adherence-review.lockdir"
 _gh_pr_field() {
     local url="$1" field="$2" out val=""
     out=$(mktemp "${TMPDIR:-/tmp}/mother-ghpr.XXXXXX") || return 0
-    if _bounded_run "${MOTHER_GH_TIMEOUT:-10}" "$out" gh pr view "$url" --json "$field" -q ".$field"; then
+    if GH_PAGER= PAGER=cat _bounded_run "${MOTHER_GH_TIMEOUT:-10}" "$out" gh pr view "$url" --json "$field" -q ".$field"; then
         val=$(tr -d '[:space:]' < "$out")
     fi
     rm -f "$out"
@@ -2542,6 +2547,21 @@ _run_adherence_pending() {
                 break
             fi
 
+            local prev_sha_runs="$sha_runs" timeouts_now
+            timeouts_now=$(jq -r '.adherence_consecutive_timeouts // 0' "$f" 2>/dev/null)
+            if [ "$timeouts_now" -ge "$MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS" ]; then
+                _job_update "$id" \
+                    '.adherence_pending = false
+                    | .needs_attention = {reason: "adherence_timeout_capped",
+                        note: ("adherence review hit the " + ($cap | tostring) + "s backstop timeout " + ($n | tostring) + " times in a row; not re-running. Review the PR by hand, then `mother retry` or ignore."),
+                        since: $now}' \
+                    --argjson cap "${MOTHER_ADHERENCE_REVIEW_TIMEOUT}" --argjson n "$timeouts_now" --arg now "$(_iso_now)" || true
+                _append_event "$id" "adherence_capped" \
+                    "$(jq -nc --arg sha "$head_sha" --argjson n "$timeouts_now" '{head_sha: $sha, reason: "consecutive_timeouts", consecutive_timeouts: $n}')"
+                _log "adherence: $id: $timeouts_now consecutive review timeouts — flagged for attention"
+                break
+            fi
+
             if [ "$head_sha" = "$reviewed_sha" ]; then
                 sha_runs=$((sha_runs + 1))
             else
@@ -2579,13 +2599,19 @@ _run_adherence_pending() {
             # folded into stdout by the inner `sh` (same pid, via exec) so nothing is lost.
             local review_out review_rc=0
             review_out=$(mktemp "${TMPDIR:-/tmp}/mother-adherence.XXXXXX")
-            _bounded_run "${MOTHER_ADHERENCE_REVIEW_TIMEOUT:-1200}" "$review_out" \
+            _bounded_run "${MOTHER_ADHERENCE_REVIEW_TIMEOUT}" "$review_out" \
                 sh -c 'exec "$@" 2>&1' sh "$MOTHER_BIN_DIR/mother" adherence-review "$id" || review_rc=$?
             while read -r line; do _log "adherence: $line"; done < "$review_out"
             rm -f "$review_out"
             if [ "$review_rc" -eq 137 ]; then
-                _log "adherence review for $id timed out after ${MOTHER_ADHERENCE_REVIEW_TIMEOUT:-1200}s (MOTHER_ADHERENCE_REVIEW_TIMEOUT) — inconclusive"
+                _log "adherence review for $id timed out after ${MOTHER_ADHERENCE_REVIEW_TIMEOUT}s (MOTHER_ADHERENCE_REVIEW_TIMEOUT) — inconclusive"
                 review_rc=2
+                # A timeout is inconclusive: give back the attempt it used, and count it separately.
+                _job_update "$id" '.adherence_reviewed_sha = $rsha | .adherence_sha_runs = $runs
+                    | .adherence_consecutive_timeouts = ((.adherence_consecutive_timeouts // 0) + 1)' \
+                    --arg rsha "$reviewed_sha" --argjson runs "$prev_sha_runs" || true
+            elif [ "$review_rc" -eq 0 ] || [ "$review_rc" -eq 1 ]; then
+                _job_update "$id" '.adherence_consecutive_timeouts = 0' || true
             fi
             if [ "$review_rc" -eq 0 ]; then
                 _log "adherence review passed for $id"
@@ -2828,7 +2854,7 @@ _run_pipeline_review() {
                     local adv_body
                     adv_body=$(printf '%s' "$advisories" \
                         | jq -r '.[] | "- [\(.severity)] \(.summary)"' 2>/dev/null) || adv_body=""
-                    _bounded_run "${MOTHER_GH_TIMEOUT:-10}" - gh pr comment "$pr_url" \
+                    GH_PAGER= PAGER=cat _bounded_run "${MOTHER_GH_TIMEOUT:-10}" - gh pr comment "$pr_url" \
                         --body "$(printf '## Pipeline Advisory Findings\n\n%s' "$adv_body")" \
                         || _log "pipeline: $id: advisory PR comment failed or timed out (best-effort, ignored)"
                 fi
