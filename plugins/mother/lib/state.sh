@@ -593,7 +593,7 @@ _takeover_stale_lockdir() {
 
 # _switch_with_lock <lockdir> <label> <tries> <cmd...>: the lock behind _quota_with_lock,
 # shared with the limiter-mode switch (lib/limiter.sh). <label> names the switch in messages.
-_ltrace() { [ -n "${MOTHER_LOCK_TRACE:-}" ] && echo "$EPOCHREALTIME pid=$$ ${lockdir##*/} $*" >> "$MOTHER_LOCK_TRACE"; return 0; }  # TMP-TRACE
+_ltrace() { [ -n "${MOTHER_LOCK_TRACE:-}" ] && echo "$EPOCHREALTIME pid=$$ ${lockdir} $*" >> "$MOTHER_LOCK_TRACE"; return 0; }  # TMP-TRACE
 _switch_with_lock() {
     local lockdir="$1" label="$2" tries_max="$3"; shift 3
     local tries=0 owner ino mtime stale
@@ -628,12 +628,12 @@ _switch_with_lock() {
                 _takeover_mutex_release "$lockdir"
             fi
             tries=$((tries + 1))
-            [ "$tries" -gt "$tries_max" ] && { echo "mother: could not acquire the $label lock" >&2; return 1; }
+            [ "$tries" -gt "$tries_max" ] && { _ltrace GIVEUP; echo "mother: could not acquire the $label lock" >&2; return 1; }
             continue
         fi
         sleep 0.05
         tries=$((tries + 1))
-        [ "$tries" -gt "$tries_max" ] && { echo "mother: could not acquire the $label lock" >&2; return 1; }
+        [ "$tries" -gt "$tries_max" ] && { _ltrace GIVEUP; echo "mother: could not acquire the $label lock" >&2; return 1; }
     done
     _ltrace ACQUIRED
     echo "$$" > "$lockdir/owner" 2>/dev/null || true
