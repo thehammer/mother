@@ -586,12 +586,14 @@ _takeover_stale_lockdir() {
        && { [ -n "$owner" ] || [ "$(_file_mtime "$lockdir")" = "$mtime" ]; }; then
         [ -n "$owner" ] && rm -f "$lockdir/owner"
         rmdir "$lockdir" 2>/dev/null || true
+        _ltrace "TOOK_OVER owner=$owner"  # TMP-TRACE
         echo "mother: took over a stale $label lock (owner ${owner:-unknown})" >&2
     fi
 }
 
 # _switch_with_lock <lockdir> <label> <tries> <cmd...>: the lock behind _quota_with_lock,
 # shared with the limiter-mode switch (lib/limiter.sh). <label> names the switch in messages.
+_ltrace() { [ -n "${MOTHER_LOCK_TRACE:-}" ] && echo "$EPOCHREALTIME pid=$$ ${lockdir##*/} $*" >> "$MOTHER_LOCK_TRACE"; return 0; }  # TMP-TRACE
 _switch_with_lock() {
     local lockdir="$1" label="$2" tries_max="$3"; shift 3
     local tries=0 owner ino mtime stale
@@ -615,6 +617,7 @@ _switch_with_lock() {
         elif [ "$mtime" -gt 0 ] && [ $(( $(date +%s) - mtime )) -gt "${MOTHER_QUOTA_LOCK_STALE_S:-30}" ]; then
             stale=1   # no owner recorded (crash before the owner write, or an old holder): age rule only
         fi
+        _ltrace "JUDGE ino=$ino owner=$owner mtime=$mtime stale=$stale"  # TMP-TRACE
         if [ "$stale" -eq 1 ]; then
             # Only one taker at a time may judge and rename: under the takeover mutex the lockdir is
             # re-judged from scratch, so a live owner that acquired the path in the meantime is seen
@@ -632,6 +635,7 @@ _switch_with_lock() {
         tries=$((tries + 1))
         [ "$tries" -gt "$tries_max" ] && { echo "mother: could not acquire the $label lock" >&2; return 1; }
     done
+    _ltrace ACQUIRED
     echo "$$" > "$lockdir/owner" 2>/dev/null || true
     local _outer_held="${_MOTHER_HELD_LOCKDIRS:-}"
     _MOTHER_HELD_LOCKDIRS="${_outer_held}|$lockdir|"
@@ -640,6 +644,7 @@ _switch_with_lock() {
     _MOTHER_HELD_LOCKDIRS="$_outer_held"
     # Ownership-checked release: never remove a lock another process has since taken over.
     local _cur; _cur=$(cat "$lockdir/owner" 2>/dev/null)
+    _ltrace "RELEASE cur=$_cur"  # TMP-TRACE
     if [ -z "$_cur" ] || [ "$_cur" = "$$" ]; then
         rm -f "$lockdir/owner"; rmdir "$lockdir" 2>/dev/null || true
     fi

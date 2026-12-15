@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [before, after]
+        variant: [after]
         test: [quota, seam]
     env:
       MOTHER_ROOT: /nonexistent-guard
@@ -40,8 +40,9 @@ jobs:
           fi
           fails=0; mkdir -p "$RUNNER_TEMP/fail"
           for i in $(seq 1 "$N"); do
+            export MOTHER_LOCK_TRACE="$RUNNER_TEMP/trace.txt"; : > "$MOTHER_LOCK_TRACE"
             if ! bats --filter "$pat" "$f" > "$RUNNER_TEMP/out.txt" 2>&1; then
-              fails=$((fails+1)); cp "$RUNNER_TEMP/out.txt" "$RUNNER_TEMP/fail/$i.txt"
+              fails=$((fails+1)); cp "$RUNNER_TEMP/out.txt" "$RUNNER_TEMP/fail/$i.txt"; sort "$MOTHER_LOCK_TRACE" > "$RUNNER_TEMP/fail/$i.trace"; [ "$fails" -ge 4 ] && break
             fi
           done
           echo "RESULT variant=${{ matrix.variant }} test=${{ matrix.test }} fails=$fails of $N" | tee -a "$GITHUB_STEP_SUMMARY"
