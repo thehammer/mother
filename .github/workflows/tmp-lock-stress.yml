@@ -42,8 +42,8 @@ jobs:
           fails=0; mkdir -p "$RUNNER_TEMP/fail"
           for i in $(seq 1 "$N"); do
             export MOTHER_LOCK_TRACE="$RUNNER_TEMP/trace.txt"; : > "$MOTHER_LOCK_TRACE"
-            if ! strace -f -ttt -e trace=mkdir,mkdirat,rmdir,unlink,unlinkat,rename,renameat,renameat2 -o "$RUNNER_TEMP/strace.txt" bats --filter "$pat" "$f" > "$RUNNER_TEMP/out.txt" 2>&1; then
-              fails=$((fails+1)); cp "$RUNNER_TEMP/out.txt" "$RUNNER_TEMP/fail/$i.txt"; sort "$MOTHER_LOCK_TRACE" > "$RUNNER_TEMP/fail/$i.trace"; grep -a 'lockdir' "$RUNNER_TEMP/strace.txt" > "$RUNNER_TEMP/fail/$i.strace"; [ "$fails" -ge 4 ] && break
+            if ! strace -f -ttt -e trace=mkdir,mkdirat,rmdir,unlink,unlinkat,rename,renameat,renameat2,clone,clone3,vfork,execve-o "$RUNNER_TEMP/strace.txt" bats --filter "$pat" "$f" > "$RUNNER_TEMP/out.txt" 2>&1; then
+              fails=$((fails+1)); cp "$RUNNER_TEMP/out.txt" "$RUNNER_TEMP/fail/$i.txt"; sort "$MOTHER_LOCK_TRACE" > "$RUNNER_TEMP/fail/$i.trace"; gzip -c "$RUNNER_TEMP/strace.txt" > "$RUNNER_TEMP/fail/$i.strace.gz"; [ "$fails" -ge 4 ] && break
             fi
           done
           echo "RESULT variant=${{ matrix.variant }} test=${{ matrix.test }} fails=$fails of $N" | tee -a "$GITHUB_STEP_SUMMARY"
