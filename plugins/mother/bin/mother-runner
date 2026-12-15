@@ -2455,7 +2455,9 @@ _run_adherence_pending() {
         # A job the loop guard capped stays out until the operator acts
         # (retry/escalate/reconcile clear the flag); otherwise it would be
         # re-marked pending and re-capped on every tick.
-        [ "$(jq -r '((.needs_attention | objects | .reason) // "")' "$f" 2>/dev/null)" = "adherence_loop_capped" ] && continue
+        case "$(jq -r '((.needs_attention | objects | .reason) // "")' "$f" 2>/dev/null)" in
+            adherence_loop_capped|adherence_timeout_capped) continue ;;
+        esac
         # Gates run before adherence; a job whose blocking gates are red is
         # never reviewed (HC-08; enforce jobs can't reach succeeded red anyway).
         [ "$(jq -r '.gates.status // ""' "$f" 2>/dev/null)" = "failed" ] && continue
@@ -2553,9 +2555,9 @@ _run_adherence_pending() {
                 _job_update "$id" \
                     '.adherence_pending = false
                     | .needs_attention = {reason: "adherence_timeout_capped",
-                        note: ("adherence review hit the " + ($cap | tostring) + "s backstop timeout " + ($n | tostring) + " times in a row; not re-running. Review the PR by hand, then `mother retry` or ignore."),
+                        note: ("adherence review hit the " + ($cap | tostring) + "s backstop timeout " + ($n | tostring) + " times in a row; not re-running. Review the PR by hand, then run `mother reconcile " + $id + " --pr-url " + $pr + " --yes` to clear the cap and allow a fresh review, or ignore."),
                         since: $now}' \
-                    --argjson cap "${MOTHER_ADHERENCE_REVIEW_TIMEOUT}" --argjson n "$timeouts_now" --arg now "$(_iso_now)" || true
+                    --argjson cap "${MOTHER_ADHERENCE_REVIEW_TIMEOUT}" --argjson n "$timeouts_now" --arg id "$id" --arg pr "$pr" --arg now "$(_iso_now)" || true
                 _append_event "$id" "adherence_capped" \
                     "$(jq -nc --arg sha "$head_sha" --argjson n "$timeouts_now" '{head_sha: $sha, reason: "consecutive_timeouts", consecutive_timeouts: $n}')"
                 _log "adherence: $id: $timeouts_now consecutive review timeouts — flagged for attention"
@@ -2572,7 +2574,7 @@ _run_adherence_pending() {
                 _job_update "$id" \
                     '.adherence_pending = false
                     | .needs_attention = {reason: "adherence_loop_capped",
-                        note: ("adherence review ran " + ($cap | tostring) + " times on head " + $sha + " without settling; not re-running. Review the PR by hand, then `mother retry` or ignore."),
+                        note: ("adherence review ran " + ($cap | tostring) + " times on head " + $sha + " without settling; not re-running. Review the PR by hand, then run `mother reconcile " + $id + " --pr-url " + $pr + " --yes` to clear the cap and allow a fresh review, or ignore."),
                         since: $now}' \
                     --argjson cap "$MOTHER_ADHERENCE_MAX_RUNS_PER_SHA" --arg sha "$head_sha" --arg now "$(_iso_now)" || true
                 _append_event "$id" "adherence_capped" \

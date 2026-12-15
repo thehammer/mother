@@ -841,6 +841,46 @@ GH
     run jq -r '.adherence_sha_runs // 0' "$JOBS_DIR/job-tcap.json"
     [ "$output" = "0" ]
     assert_event_kind "job-tcap" "adherence_capped"
+
+    # Further ticks past the cap neither re-mark the job nor re-fire the cap.
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    _reap_marker
+    run jq -r '.adherence_pending' "$JOBS_DIR/job-tcap.json"
+    [ "$output" = "false" ]
+    [ "$(grep -c '"adherence_capped"' "$EVENTS_DIR/job-tcap.jsonl")" = "1" ]
+}
+
+@test "adherence loop: the hinted mother reconcile command clears the timeout cap and a review can run again" {
+    _make_succeeded_job "job-trec"
+    export MOCK_CLAUDE_STDOUT="ADHERENCE: pass"
+    export MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS=2
+    jq '.adherence_consecutive_timeouts = 2' "$JOBS_DIR/job-trec.json" > "$JOBS_DIR/t.json" && mv "$JOBS_DIR/t.json" "$JOBS_DIR/job-trec.json"
+
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    run jq -r '.needs_attention.reason' "$JOBS_DIR/job-trec.json"
+    [ "$output" = "adherence_timeout_capped" ]
+    run jq -r '.needs_attention.note' "$JOBS_DIR/job-trec.json"
+    [[ "$output" == *"mother reconcile job-trec --pr-url https://github.com/Carefeed/test/pull/42 --yes"* ]]
+
+    run mother reconcile job-trec --pr-url https://github.com/Carefeed/test/pull/42 --yes
+    [ "$status" -eq 0 ]
+    run jq -r '(.needs_attention.reason // "none") + " " + (.adherence_consecutive_timeouts | tostring)' "$JOBS_DIR/job-trec.json"
+    [ "$output" = "none 0" ]
+
+    cat > "$_MOCK_BIN/gh" <<'GH'
+#!/usr/bin/env bash
+if [ "$4" = "--json" ]; then echo "sha-abc"; exit 0; fi
+echo "(mock gh output)"
+exit 0
+GH
+    run mother-runner --adherence-tick
+    [ "$status" -eq 0 ]
+    run jq -r '.adherence_status' "$JOBS_DIR/job-trec.json"
+    [ "$output" = "passed" ]
 }
 
 @test "review-phase: hung 'gh pr view --comments' is bounded and inconclusive (rc 2)" {

@@ -2515,7 +2515,8 @@ _retry_locked() {
         | .adherence_notes = null
         | .adherence_attempts = 0
         | .adherence_sha_runs = 0
-        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "unpushed_commit")) then .needs_attention = null else . end)
+        | .adherence_consecutive_timeouts = 0
+        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "adherence_timeout_capped", "unpushed_commit")) then .needs_attention = null else . end)
         | .failure_routed = null
         | .not_before = null | .backoff_count = null | .backoff_first_at = null
         | (if $hold == 1 then .activity = null | .operator_hold = null else . end)
@@ -2609,7 +2610,8 @@ cmd_escalate() {
         | .adherence_notes = null
         | .adherence_attempts = 0
         | .adherence_sha_runs = 0
-        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "unpushed_commit")) then .needs_attention = null else . end)
+        | .adherence_consecutive_timeouts = 0
+        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "adherence_timeout_capped", "unpushed_commit")) then .needs_attention = null else . end)
         | .force_start = null
         | .force_ignore_deps = null
         | .not_before = null | .backoff_count = null | .backoff_first_at = null
@@ -2808,7 +2810,8 @@ HITEOF
         | .adherence_notes = null
         | .adherence_attempts = 0
         | .adherence_sha_runs = 0
-        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "unpushed_commit")) then .needs_attention = null else . end)
+        | .adherence_consecutive_timeouts = 0
+        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "adherence_timeout_capped", "unpushed_commit")) then .needs_attention = null else . end)
         | .failure_reason = null
         | .failure_routed = null
         ' "$job_file") || _die "reconcile: jq update failed"
@@ -4464,7 +4467,7 @@ cmd_resume() {
         | .not_before = null | .backoff_count = null | .backoff_first_at = null
         | (if (.limiter|type) == "object" then .limiter |= del(.wait) else . end)
         | (if $skip == "1" then .skip_gates_once = {by: "owner", at: $ts} else . end)
-        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "unpushed_commit")) then .needs_attention = null else . end)
+        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "adherence_timeout_capped", "unpushed_commit")) then .needs_attention = null else . end)
         | .state = "ready"
         | '"$(_decision_resume_jq "$decision_kind")"'
         | '"$MOTHER_DECISION_RESOLVE_JQ"
