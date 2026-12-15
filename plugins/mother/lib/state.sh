@@ -571,26 +571,53 @@ _quota_with_lock() {
     _switch_with_lock "$(_quota_gate_file).lockdir" "quota-gate" "$@"
 }
 
+# _lock_mkdir <dir>: THE exclusive create behind every mkdir lock here. `mkdir` alone is not trusted:
+# uutils coreutils (the default on Ubuntu 26.04, so GitHub's ubuntu-latest) checks "does it exist?" and then
+# creates, and when two mkdirs of one path race it reports success to BOTH (measured: 1500 of 3000 races;
+# mother#134/#135). So after a mkdir that says it succeeded, the winner is decided by an O_EXCL create of
+# <dir>/owner (bash's noclobber, a builtin: no external binary to be wrong). Returns 0 = held, with our pid
+# recorded; 1 = somebody else holds it. Sets _LOCK_OWNER_WRITE_FAILED=1 when the dir is ours but the owner
+# file could not be written for a reason other than "it already exists" (a holder that then has no pid on record).
+_lock_mkdir() {
+    _LOCK_OWNER_WRITE_FAILED=0
+    mkdir "$1" 2>/dev/null || return 1
+    ( set -C; echo "$$" > "$1/owner" ) 2>/dev/null && return 0
+    [ -e "$1/owner" ] && return 1
+    _LOCK_OWNER_WRITE_FAILED=1
+    return 0
+}
+
 # _takeover_mutex_acquire <lockdir>: short-lived mkdir mutex (<lockdir>.takeover) that serializes
 # stale-lock takeovers. Its own owner is recorded; a dead owner (or an owner-less dir older than 5s)
 # is removed. Gives up after ~2s (returns 1); the caller just retries its main loop.
 _takeover_mutex_acquire() {
-    local m="$1.takeover" n=0 o
-    while ! mkdir "$m" 2>/dev/null; do
+    local m="$1.takeover" n=0 o m_mtime
+    while ! _lock_mkdir "$m"; do
         o=$(cat "$m/owner" 2>/dev/null)
         if [ -n "$o" ]; then
             kill -0 "$o" 2>/dev/null || { rm -f "$m/owner"; rmdir "$m" 2>/dev/null || true; continue; }
-        elif [ -d "$m" ] && [ $(( $(date +%s) - $(_file_mtime "$m") )) -gt 5 ]; then
-            rmdir "$m" 2>/dev/null || true; continue
+        elif [ -d "$m" ]; then
+            # mtime 0 = the dir vanished (or stat failed) while we looked: that is not "ancient".
+            m_mtime=$(_file_mtime "$m")
+            if [ "$m_mtime" -gt 0 ] && [ $(( $(date +%s) - m_mtime )) -gt 5 ]; then
+                rmdir "$m" 2>/dev/null || true; continue
+            fi
         fi
         n=$((n + 1)); [ "$n" -gt 40 ] && return 1
         sleep 0.05
     done
-    echo "$$" > "$m/owner" 2>/dev/null || true
+    _TAKEOVER_MUTEX_OWNERLESS=$_LOCK_OWNER_WRITE_FAILED
     return 0
 }
 
-_takeover_mutex_release() { rm -f "$1.takeover/owner"; rmdir "$1.takeover" 2>/dev/null || true; }
+# Ownership-checked: only remove the mutex if it is still ours (our pid in it, or empty because our own
+# owner write failed). Never remove a dir another process created after a takeover removed ours.
+_takeover_mutex_release() {
+    local cur; cur=$(cat "$1.takeover/owner" 2>/dev/null)
+    if [ "$cur" = "$$" ] || { [ -z "$cur" ] && [ "${_TAKEOVER_MUTEX_OWNERLESS:-0}" = 1 ]; }; then
+        rm -f "$1.takeover/owner"; rmdir "$1.takeover" 2>/dev/null || true
+    fi
+}
 
 # _takeover_stale_lockdir <lockdir> <label>: called with the takeover mutex held. Re-reads the lock's
 # identity and removes it only if it is still stale (dead recorded owner, or owner-less and old).
@@ -604,13 +631,18 @@ _takeover_stale_lockdir() {
     [ "${MOTHER_TEST_ROOT:-}" = "1" ] && [ -n "${MOTHER_TEST_TAKEOVER_DELAY_S:-}" ] && sleep "$MOTHER_TEST_TAKEOVER_DELAY_S"
     if [ -n "$owner" ]; then
         kill -0 "$owner" 2>/dev/null && return 0
-    elif [ $(( $(date +%s) - mtime )) -le "${MOTHER_QUOTA_LOCK_STALE_S:-30}" ]; then
-        return 0
+    elif [ "$mtime" -le 0 ] || [ $(( $(date +%s) - mtime )) -le "${MOTHER_QUOTA_LOCK_STALE_S:-30}" ]; then
+        return 0   # young, or mtime unreadable (dir vanished mid-judgement): never "ancient"
     fi
     # Mutex held: nobody else renames. A live owner that took the path during the hook is caught here.
+    # The inode alone is not an identity (ext4/tmpfs reuse a freed inode number at once, APFS does not), so
+    # an owner-less dir is also re-checked by mtime, and removed with rmdir only: if the holder has written
+    # its owner file meanwhile, rmdir fails instead of stealing the lock.
     if [ "$(ls -di "$lockdir" 2>/dev/null | awk '{print $1}')" = "$ino" ] \
-       && [ "$(cat "$lockdir/owner" 2>/dev/null)" = "$owner" ]; then
-        rm -f "$lockdir/owner"; rmdir "$lockdir" 2>/dev/null || true
+       && [ "$(cat "$lockdir/owner" 2>/dev/null)" = "$owner" ] \
+       && { [ -n "$owner" ] || [ "$(_file_mtime "$lockdir")" = "$mtime" ]; }; then
+        [ -n "$owner" ] && rm -f "$lockdir/owner"
+        rmdir "$lockdir" 2>/dev/null || true
         echo "mother: took over a stale $label lock (owner ${owner:-unknown})" >&2
     fi
 }
@@ -626,7 +658,7 @@ _switch_with_lock() {
     # normally; a backgrounded *function* subshell would inherit it, and none takes locks.
     case "${_MOTHER_HELD_LOCKDIRS:-}" in *"|$lockdir|"*) "$@"; return $? ;; esac
     mkdir -p "$(dirname "$lockdir")" 2>/dev/null
-    while ! mkdir "$lockdir" 2>/dev/null; do
+    while ! _lock_mkdir "$lockdir"; do
         # Identity of the lockdir we are judging: inode, owner, mtime (read in this order).
         ino=$(ls -di "$lockdir" 2>/dev/null | awk '{print $1}')
         owner=$(cat "$lockdir/owner" 2>/dev/null)
@@ -637,7 +669,7 @@ _switch_with_lock() {
         elif [ -n "$owner" ]; then
             # A recorded owner decides alone: alive = never taken over, however long it holds.
             kill -0 "$owner" 2>/dev/null || stale=1
-        elif [ $(( $(date +%s) - mtime )) -gt "${MOTHER_QUOTA_LOCK_STALE_S:-30}" ]; then
+        elif [ "$mtime" -gt 0 ] && [ $(( $(date +%s) - mtime )) -gt "${MOTHER_QUOTA_LOCK_STALE_S:-30}" ]; then
             stale=1   # no owner recorded (crash before the owner write, or an old holder): age rule only
         fi
         if [ "$stale" -eq 1 ]; then
@@ -657,13 +689,18 @@ _switch_with_lock() {
         tries=$((tries + 1))
         [ "$tries" -gt "$tries_max" ] && { echo "mother: could not acquire the $label lock" >&2; return 1; }
     done
-    echo "$$" > "$lockdir/owner" 2>/dev/null || true
+    local _owner_write_failed=$_LOCK_OWNER_WRITE_FAILED   # _lock_mkdir already recorded our pid
     local _outer_held="${_MOTHER_HELD_LOCKDIRS:-}"
     _MOTHER_HELD_LOCKDIRS="${_outer_held}|$lockdir|"
     "$@"
     local rc=$?
     _MOTHER_HELD_LOCKDIRS="$_outer_held"
-    rm -f "$lockdir/owner"; rmdir "$lockdir" 2>/dev/null || true
+    # Ownership-checked release: never remove a lock another process has since taken over. An empty owner
+    # file is ours only if our own owner write failed; otherwise it is another holder's fresh dir.
+    local _cur; _cur=$(cat "$lockdir/owner" 2>/dev/null)
+    if [ "$_cur" = "$$" ] || { [ -z "$_cur" ] && [ "$_owner_write_failed" = 1 ]; }; then
+        rm -f "$lockdir/owner"; rmdir "$lockdir" 2>/dev/null || true
+    fi
     return $rc
 }
 

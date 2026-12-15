@@ -342,6 +342,11 @@ the bats result: with no args both halves run and the script prints `go: PASS|FA
   subdirectory (bats would silently skip it). Refresh weights from a CI run:
   `gh run download <run-id> -p 'bats-timings-*' -D /tmp/t && plugins/mother/scripts/test-shards.sh weights /tmp/t`.
   `MOTHER_TEST_LANES=2` runs two file lists concurrently inside a shard.
+- **`mkdir` is not an exclusive lock on GitHub runners.** `ubuntu-latest` is Ubuntu 26.04 with uutils coreutils 0.10.0, whose
+  `mkdir` reports success to BOTH of two racing callers (measured 1500 of 3000 races; GNU and BSD `mkdir` do not). Every
+  `<x>.lockdir` taker goes through `_lock_mkdir` (`lib/state.sh`), which decides the winner by an O_EXCL create of `<dir>/owner`
+  (bash `set -C`, a builtin). Never use bare `mkdir` as a mutex or as a test's overlap detector; use `_switch_with_lock` or a
+  noclobber create. This was the cause of mother#134/#135.
 - **Quarantine:** `tests/quarantine.tsv` lists known-flaky tests (`target<TAB>name<TAB>issue URL<TAB>note`; target is
   a bats file or `go`). A quarantined test that fails is re-run once, alone; passing on retry keeps the shard
   green but emits a `::warning::` and a step-summary line. Failing twice is red. Any non-quarantined failure is red
