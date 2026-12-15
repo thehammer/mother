@@ -122,7 +122,8 @@ _usage_with_lock() {
         return $?
     fi
     local lockdir="${lockable}.lockdir" tries=0 o
-    while ! mkdir "$lockdir" 2>/dev/null; do
+    # mkdir alone is not exclusive on uutils coreutils (see _lock_mkdir in state.sh): O_EXCL-create the owner too.
+    while ! { mkdir "$lockdir" 2>/dev/null && ( set -C; echo "$$" > "$lockdir/owner" ) 2>/dev/null; }; do
         o=$(cat "$lockdir/owner" 2>/dev/null)
         if [ -n "$o" ] && ! kill -0 "$o" 2>/dev/null; then
             rm -f "$lockdir/owner"; rmdir "$lockdir" 2>/dev/null || true; continue
@@ -131,7 +132,6 @@ _usage_with_lock() {
         tries=$((tries + 1))
         [ "$tries" -gt 200 ] && { echo "mother: could not acquire the usage lock for $lockable" >&2; return 1; }
     done
-    echo "$$" > "$lockdir/owner" 2>/dev/null || true
     "$@"
     local rc=$?
     rm -f "$lockdir/owner"; rmdir "$lockdir" 2>/dev/null || true

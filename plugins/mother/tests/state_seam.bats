@@ -1488,7 +1488,6 @@ _ss_emit() {
     ( _ss_in_world "$SS_C" 0 bash -c '"$0" "$1" "$2" < "$3"' "$SS_COORD_APPLY" "$SS_C" "$id" "$ops" >/dev/null 2>&1 ) & p1=$!
     ( _ss_in_world "$SS_C" 0 bash -c '"$0" "$1" "$2" < "$3"' "$SS_COORD_APPLY" "$SS_C" "$id" "$ops" >/dev/null 2>&1 ) & p2=$!
     wait "$p1" || true; wait "$p2" || true
-    echo "# DBG lines=$(wc -l < "$SS_C/events/$id.jsonl" | tr -d ' ') uniq=$(jq -s 'map(.detail.n) | unique | length' "$SS_C/events/$id.jsonl") SS_C=$SS_C" >&3  # TMP-TRACE
     [ "$(wc -l < "$SS_C/events/$id.jsonl" | tr -d ' ')" = "25" ]
     [ "$(jq -s 'map(.detail.n) | unique | length' "$SS_C/events/$id.jsonl")" = "25" ]
 }
