@@ -1,0 +1,53 @@
+# TEMPORARY (mother#134 measurement). Remove before merge.
+name: tmp-lock-stress
+on:
+  push:
+    branches: [fix/134-switch-with-lock-race]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [before, after]
+        test: [quota, seam]
+    env:
+      MOTHER_ROOT: /nonexistent-guard
+      MOTHER_TEST_LANES: "1"
+      GIT_AUTHOR_NAME: mother-ci
+      GIT_AUTHOR_EMAIL: ci@invalid
+      GIT_COMMITTER_NAME: mother-ci
+      GIT_COMMITTER_EMAIL: ci@invalid
+      N: "300"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/bats-setup
+      - name: Use main's state.sh (before)
+        if: matrix.variant == 'before'
+        run: git fetch origin main --depth 1 && git show origin/main:plugins/mother/lib/state.sh > plugins/mother/lib/state.sh
+      - name: Loop
+        shell: bash
+        run: |
+          cd plugins/mother/tests
+          if [ "${{ matrix.test }}" = quota ]; then
+            f=quota_gate.bats; pat='cas: two concurrent evaluators of an expired off_until_reset'; export MOTHER_TEST_DISPATCH_MODE=worker
+          else
+            f=state_seam.bats; pat='locking: two replays of the same outbox'
+          fi
+          fails=0; mkdir -p "$RUNNER_TEMP/fail"
+          for i in $(seq 1 "$N"); do
+            if ! bats --filter "$pat" "$f" > "$RUNNER_TEMP/out.txt" 2>&1; then
+              fails=$((fails+1)); cp "$RUNNER_TEMP/out.txt" "$RUNNER_TEMP/fail/$i.txt"
+            fi
+          done
+          echo "RESULT variant=${{ matrix.variant }} test=${{ matrix.test }} fails=$fails of $N" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fail-${{ matrix.variant }}-${{ matrix.test }}
+          path: ${{ runner.temp }}/fail
+          if-no-files-found: ignore
