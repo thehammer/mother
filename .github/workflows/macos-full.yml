@@ -1,0 +1,89 @@
+# Mother CI, full suite on macOS: NOT a required check, never on pull_request.
+#
+# The PR workflow (test.yml) runs the bats suite on Linux and only the `# requires: macos` files on macOS, so
+# nothing there exercises the macOS-only paths Mother hits in production (broker/peer_darwin.go LOCAL_PEERPID,
+# lib/notify.sh osascript/terminal-notifier, launchctl in bin/mother, BSD `date -j`/`date -r`). This workflow
+# runs EVERYTHING on macos-15: `run-tests.sh` with no args = Go half (gofmt, vet, build, go test, natively on
+# macOS so peer_darwin.go compiles and runs) plus every tests/*.bats file, tagged or not.
+#
+# Triggers: nightly at 09:17 UTC, and by hand:
+#   gh workflow run macos-full.yml --ref <branch>        (or Actions tab -> macos-full -> Run workflow)
+#
+# One macOS job (hosted macOS concurrency is shared and small). It is not in `ci-ok`'s needs.
+# On failure on main (schedule or a manual run against main) the `report` job opens or updates a single
+# issue labelled `ci-macos`; it is the only place with `issues: write`. Runs on other branches just fail.
+name: macos-full
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-full-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MOTHER_ROOT: /nonexistent-guard
+  MOTHER_TEST_STRICT_SKIPS: "1"
+  MOTHER_TEST_LANES: "1"
+  GIT_AUTHOR_NAME: mother-ci
+  GIT_AUTHOR_EMAIL: ci@invalid
+  GIT_COMMITTER_NAME: mother-ci
+  GIT_COMMITTER_EMAIL: ci@invalid
+
+jobs:
+  full:
+    name: full suite (macOS)
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/bats-setup
+      - name: Guard (before)
+        run: |
+          if [ -e "$HOME/.mother" ]; then echo "::error::$HOME/.mother exists before the run"; exit 1; fi
+      - name: Run the whole suite (Go + every bats file)
+        run: ./plugins/mother/scripts/run-tests.sh
+      - name: Guard (after)
+        if: always()
+        run: |
+          rc=0
+          if [ -e "$HOME/.mother" ]; then echo "::error::the run created $HOME/.mother"; rc=1; fi
+          if [ -e /nonexistent-guard ]; then echo "::error::the run created /nonexistent-guard (MOTHER_ROOT leaked into a code path)"; rc=1; fi
+          exit "$rc"
+      - name: Upload output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bats-macos-full
+          path: ${{ runner.temp }}/bats-out
+          if-no-files-found: warn
+
+  report:
+    name: report failure
+    needs: full
+    if: ${{ always() && needs.full.result != 'success' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RESULT: ${{ needs.full.result }}
+    steps:
+      - name: Open or update the ci-macos issue
+        run: |
+          gh label create ci-macos --color D93F0B --description "Full-suite macOS run failed" 2>/dev/null || true
+          body="The full-suite macOS run ended **$RESULT** on \`main\` (${GITHUB_SHA::7}): $RUN_URL"
+          num="$(gh issue list --label ci-macos --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body "$body"
+          else
+            gh issue create --label ci-macos --title "CI: full-suite macOS run is failing" --body "$body"
+          fi
