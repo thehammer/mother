@@ -574,13 +574,18 @@ _takeover_stale_lockdir() {
     [ "${MOTHER_TEST_ROOT:-}" = "1" ] && [ -n "${MOTHER_TEST_TAKEOVER_DELAY_S:-}" ] && sleep "$MOTHER_TEST_TAKEOVER_DELAY_S"
     if [ -n "$owner" ]; then
         kill -0 "$owner" 2>/dev/null && return 0
-    elif [ $(( $(date +%s) - mtime )) -le "${MOTHER_QUOTA_LOCK_STALE_S:-30}" ]; then
-        return 0
+    elif [ "$mtime" -le 0 ] || [ $(( $(date +%s) - mtime )) -le "${MOTHER_QUOTA_LOCK_STALE_S:-30}" ]; then
+        return 0   # young, or mtime unreadable (dir vanished mid-judgement): never "ancient"
     fi
     # Mutex held: nobody else renames. A live owner that took the path during the hook is caught here.
+    # The inode alone is not an identity (ext4/tmpfs reuse a freed inode number at once, APFS does not), so
+    # an owner-less dir is also re-checked by mtime, and removed with rmdir only: if the holder has written
+    # its owner file meanwhile, rmdir fails instead of stealing the lock.
     if [ "$(ls -di "$lockdir" 2>/dev/null | awk '{print $1}')" = "$ino" ] \
-       && [ "$(cat "$lockdir/owner" 2>/dev/null)" = "$owner" ]; then
-        rm -f "$lockdir/owner"; rmdir "$lockdir" 2>/dev/null || true
+       && [ "$(cat "$lockdir/owner" 2>/dev/null)" = "$owner" ] \
+       && { [ -n "$owner" ] || [ "$(_file_mtime "$lockdir")" = "$mtime" ]; }; then
+        [ -n "$owner" ] && rm -f "$lockdir/owner"
+        rmdir "$lockdir" 2>/dev/null || true
         echo "mother: took over a stale $label lock (owner ${owner:-unknown})" >&2
     fi
 }
@@ -607,7 +612,7 @@ _switch_with_lock() {
         elif [ -n "$owner" ]; then
             # A recorded owner decides alone: alive = never taken over, however long it holds.
             kill -0 "$owner" 2>/dev/null || stale=1
-        elif [ $(( $(date +%s) - mtime )) -gt "${MOTHER_QUOTA_LOCK_STALE_S:-30}" ]; then
+        elif [ "$mtime" -gt 0 ] && [ $(( $(date +%s) - mtime )) -gt "${MOTHER_QUOTA_LOCK_STALE_S:-30}" ]; then
             stale=1   # no owner recorded (crash before the owner write, or an old holder): age rule only
         fi
         if [ "$stale" -eq 1 ]; then
@@ -633,7 +638,11 @@ _switch_with_lock() {
     "$@"
     local rc=$?
     _MOTHER_HELD_LOCKDIRS="$_outer_held"
-    rm -f "$lockdir/owner"; rmdir "$lockdir" 2>/dev/null || true
+    # Ownership-checked release: never remove a lock another process has since taken over.
+    local _cur; _cur=$(cat "$lockdir/owner" 2>/dev/null)
+    if [ -z "$_cur" ] || [ "$_cur" = "$$" ]; then
+        rm -f "$lockdir/owner"; rmdir "$lockdir" 2>/dev/null || true
+    fi
     return $rc
 }
 
