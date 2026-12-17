@@ -36,7 +36,7 @@
 # mother_heavy_limit, _heavy_is_stale.
 
 _HEAVY_POOLS="xcode rust heavy"
-_HEAVY_ROOT_DIR=""
+_HEAVY_ROOT_DIR="" HEAVY_LOG_TS=""
 _HEAVY_LOG_MAX=262144
 
 # mother_heavy_root — the slot tree.
@@ -171,8 +171,10 @@ _heavy_log() {
                 [ "$(_heavy_int "$size" 0)" -le "$_HEAVY_LOG_MAX" ] || mv -f "$log" "$log.1" 2>/dev/null ;;
         esac
     fi
-    printf '%s %s pool=%s class=%s pid=%s job=%s label=%s%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+    # HEAVY_LOG_TS: a timestamp the caller already has (saves a `date` on the uncontended path); used once.
+    printf '%s %s pool=%s class=%s pid=%s job=%s label=%s%s\n' "${HEAVY_LOG_TS:-$(date -u '+%Y-%m-%dT%H:%M:%SZ')}" \
         "$ev" "$pool" "$class" "$pid" "$job" "$label" "${*:+ $*}" >>"$log" 2>/dev/null
+    HEAVY_LOG_TS=""
     return 0
 }
 

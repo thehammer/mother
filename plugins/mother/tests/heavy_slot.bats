@@ -166,6 +166,30 @@ _tree_snapshot() {
     _no_overlap a b
 }
 
+@test "four helpers released at the same instant never exceed a limit of 1" {
+    # The fixed slot index is what keeps the limit race-free: helpers that all read "1 free" at once
+    # still contend for the same `slot-1` mkdir, so only one wins. A barrier lines the four up.
+    export MOTHER_HEAVY_XCODE_LIMIT=1
+    cat > "$_MOCK_BIN/racer" <<'SH'
+#!/usr/bin/env bash
+while [ ! -f "$MOTHER_ROOT/go" ]; do sleep 0.01; done
+exec mother-heavy-slot xcode -- timed "$1" 0.5
+SH
+    chmod +x "$_MOCK_BIN/racer"
+    local n pids=""
+    for n in r1 r2 r3 r4; do _bg "$n" racer "$n"; pids="$pids $BGPID"; done
+    sleep 0.3
+    touch "$MOTHER_ROOT/go"
+    for n in $pids; do _finish "$n" 30; [ "$RC" -eq 0 ]; done
+    local x y
+    for x in r1 r2 r3 r4; do
+        for y in r1 r2 r3 r4; do
+            [ "$x" \< "$y" ] || continue
+            _no_overlap "$x" "$y"
+        done
+    done
+}
+
 @test "swift and xcode share one pool" {
     export MOTHER_HEAVY_XCODE_LIMIT=1
     _bg a mother-heavy-slot swift -- timed a; pa=$BGPID

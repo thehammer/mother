@@ -122,7 +122,8 @@ trap '_on_signal HUP 1' HUP
 [ -d "$pdir" ] || mkdir -p "$pdir" 2>/dev/null || [ -d "$pdir" ] || _fail_open "cannot create $pdir" "$@"
 
 # One `date` per run: later wall-clock times are derived from bash's $SECONDS.
-started=$(date +%s)
+started=$(date -u '+%s %Y-%m-%dT%H:%M:%SZ')
+started_iso="${started#* }" started="${started%% *}"
 s0=$SECONDS
 # The owner/ticket line with an EPOCH placeholder (filled with the time the slot or ticket is taken).
 owner=$(_heavy_owner_line "$class" "$label" EPOCH)
@@ -174,6 +175,8 @@ ACQUIRED_S=$SECONDS
 SLOT="$HS_SLOT"
 _cleanup_ticket
 waited=$((SECONDS - s0))
+# shellcheck disable=SC2034  # read by _heavy_log (lib/heavy_slot.sh)
+[ "$waited" -eq 0 ] && HEAVY_LOG_TS="$started_iso"
 _heavy_log acquired "$pool" "$class" "$$" "$job" "$label" "waited=$waited"
 [ "$said_wait" -eq 1 ] && echo "got heavy slot $pool after ${waited}s" >&2
 
