@@ -27,6 +27,11 @@
 
 : "${MOTHER_SUPERVISOR_OUTLIVE_WARN_S:=600}"
 
+# The "runner loop is not ticking" label needs lib/runner_loop.sh; load it here so every caller gets it.
+# shellcheck source=/dev/null
+type mother_runner_loop_not_ticking >/dev/null 2>&1 \
+    || { [ -r "${BASH_SOURCE[0]%/*}/runner_loop.sh" ] && source "${BASH_SOURCE[0]%/*}/runner_loop.sh"; }
+
 # The derivation, as a jq program. Inputs (--argjson): now (epoch), sv (supervisor pid, 0 = worker
 # lease with no pid, null = none), cur (gates current.json or null), drain (drain.json or null),
 # ysince (ISO of the first quota_release_waiting_on_supervisor event after the resume, or ""),
@@ -137,7 +142,7 @@ def join_nn(a): a | map(select(. != null and . != "")) | join(", ");
       res("waiting"; "runner_stalled"; "the runner loop is not ticking (see mother status)"; null)
     elif $st == "queued" then
       (($j.depends_on // []) | if type == "array" then map(select(. != null and . != "")) else [] end) as $deps
-      | if ($deps | length) == 0 then
+      | if ($deps | length) == 0 and (($j.dep_wait.dep_id // "") | tostring) == "" then
           res("waiting"; "next"; "queued; the runner promotes it on its next tick"; null)
         else
           res("held"; "dependency_wait";
