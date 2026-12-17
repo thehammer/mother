@@ -453,6 +453,14 @@ Defaults preserve current behavior — every variable is optional.
 | `MOTHER_WORKER_AGENT` | (auto) | Force a specific worker agent name |
 | `MOTHER_PREAMBLE_PATH` | `<plugin>/templates/preamble.md` | Capabilities preamble prepended to every worker's prompt; point at `/dev/null` to disable |
 | `MOTHER_CONCURRENCY` | `2` | Max parallel jobs. Any `MOTHER_*` variable can also be set in `$MOTHER_ROOT/config.env` (`KEY=VALUE` lines; the environment wins) — unlike a hand-edited launchd plist, that survives `mother daemon install`. `mother status` shows the effective value and its source |
+| `MOTHER_HEAVY_XCODE_LIMIT` | `1` | Heavy-build turnstile (`mother heavy`): concurrent slots for the `xcode` pool, shared by the `xcode` and `swift` classes. `0` = unlimited. A non-integer falls back to the default with a warning. See [`docs/runbooks/heavy-slots.md`](docs/runbooks/heavy-slots.md) |
+| `MOTHER_HEAVY_RUST_LIMIT` / `MOTHER_HEAVY_HEAVY_LIMIT` | `2` / `2` | Slots for the `rust` and `heavy` pools (`0` = unlimited) |
+| `MOTHER_HEAVY_MAX_WAIT_S` | `2700` | Longest `mother heavy` waits for a slot before giving up with exit 75 (the command is not run); `--timeout` overrides per call |
+| `MOTHER_HEAVY_POLL_S` | `2` | Seconds between slot checks while waiting (decimals allowed) |
+| `MOTHER_HEAVY_GATES` | `1` | Run local quality gates whose command matches `MOTHER_HEAVY_GATE_PATTERNS` through the turnstile; `0` disables. A gate whose slot wait times out is `unavailable` (`heavy_slot_timeout`), never `failed` |
+| `MOTHER_HEAVY_GATE_PATTERNS` | `xcodebuild`, `swift test\|build`, `cargo [+toolchain] test\|build\|clippy\|nextest` | `;`-separated `class=ERE` pairs matched against a local gate's command; first match wins |
+| `MOTHER_HEAVY_GATE_MAKE_TARGETS` | (empty) | Space-separated `make` targets classed `heavy` in gates. Leave out remote offload targets such as `ci-remote` |
+| `MOTHER_HEAVY_GATE_MAX_WAIT_S` | half the check's `timeout_s` | Slot wait bound inside a gate (capped at `MOTHER_HEAVY_MAX_WAIT_S`, kept below the check's timeout) |
 | `MOTHER_CODE_ROOT` | `~/Code` | Folder whose children are your repos: `mother add` defaults `--repo-path` to `<root>/<repo>`, and `mother gc` scans `<root>/*/target`. A leading `~` is expanded. Set it in `config.env` to make it durable |
 | `MOTHER_POLL_INTERVAL` | `2` | Daemon tick interval (seconds) |
 | `MOTHER_SHUTDOWN_GRACE` | `30` | Seconds the daemon waits for children before exiting |

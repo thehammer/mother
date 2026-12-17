@@ -23,6 +23,7 @@ mother_kill_tree() {
 #   MOTHER_WD_OUTCOME   done | timeout | noresult (cd failed / killed externally)
 #   MOTHER_WD_RC        the command's exit code (124 on timeout, 1 on noresult)
 # Always returns 0. Cleans up its own state files.
+# shellcheck disable=SC2034  # MOTHER_WD_* are outputs read by the callers
 mother_watchdog_run() {
     local timeout="$1" prefix="$2" cwd="$3"
     shift 3
@@ -60,11 +61,24 @@ mother_watchdog_run() {
     if [ -f "$prefix.timeout" ]; then
         MOTHER_WD_OUTCOME=timeout; MOTHER_WD_RC=124
     elif [ -f "$prefix.rc" ]; then
-        MOTHER_WD_OUTCOME=done
+        MOTHER_WD_OUTCOME="done"
         MOTHER_WD_RC=$(cat "$prefix.rc" 2>/dev/null); MOTHER_WD_RC="${MOTHER_WD_RC:-1}"
     else
         MOTHER_WD_OUTCOME=noresult; MOTHER_WD_RC=1
     fi
     rm -f "$prefix.timeout" "$prefix.rc"
     return 0
+}
+
+# mother_proc_start <pid> — the process start time as `ps -o lstart=` prints it,
+# whitespace-normalised (runs of spaces squeezed, no leading/trailing space).
+# Same output as mother-runner's _proc_start. Empty when the pid is gone.
+mother_proc_start() {
+    local s IFS=' '
+    s=$(ps -o lstart= -p "$1" 2>/dev/null) || return 0
+    # One exec instead of ps|tr|sed: word splitting squeezes the space runs ps pads with (lstart holds
+    # letters, digits, colons and spaces only, so nothing can glob).
+    # shellcheck disable=SC2086
+    set -- $s
+    printf '%s' "$*"
 }
