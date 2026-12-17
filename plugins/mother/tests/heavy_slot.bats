@@ -791,3 +791,46 @@ SH
     [ "$status" -ne 0 ]
     [ ! -d "$SLOTS/xcode/slot-1" ]
 }
+
+@test "two racing mkdirs that both report success (uutils coreutils) still give the slot to one helper" {
+    # uutils `mkdir` (GitHub's ubuntu-latest) tells BOTH of two racing callers it created the dir. The shim
+    # reproduces that on any platform: the first two `mkdir .../xcode/slot-1` calls wait for each other
+    # (bounded, 10 s), then both "succeed" (mkdir -p). The O_EXCL owner create must still pick one winner.
+    export MOTHER_HEAVY_XCODE_LIMIT=1
+    mkdir -p "$SLOTS/xcode"
+    real_mkdir=$(command -v mkdir)
+    cat > "$_MOCK_BIN/mkdir" <<SH
+#!/usr/bin/env bash
+for a in "\$@"; do
+    case "\$a" in
+        */xcode/slot-1)
+            n=\$(ls "$MOTHER_ROOT"/mkdir.arrived.* 2>/dev/null | wc -l | tr -d ' ')
+            if [ "\$n" -lt 2 ]; then
+                : > "$MOTHER_ROOT/mkdir.arrived.\$\$"
+                i=0
+                while [ "\$(ls "$MOTHER_ROOT"/mkdir.arrived.* 2>/dev/null | wc -l | tr -d ' ')" -lt 2 ] && [ "\$i" -lt 200 ]; do
+                    sleep 0.05; i=\$((i + 1))
+                done
+                exec "$real_mkdir" -p "\$a"
+            fi ;;
+    esac
+done
+exec "$real_mkdir" "\$@"
+SH
+    chmod +x "$_MOCK_BIN/mkdir"
+
+    _bg a mother-heavy-slot xcode --timeout 20 -- timed a 1; pa=$BGPID
+    _until 10 eval 'ls "$MOTHER_ROOT"/mkdir.arrived.* >/dev/null 2>&1'
+    _bg b mother-heavy-slot xcode --timeout 20 -- timed b 1; pb=$BGPID
+    _finish "$pa" 25; ra=$RC
+    _finish "$pb" 25; rb=$RC
+    command rm -f "$_MOCK_BIN/mkdir"
+    [ "$(ls "$MOTHER_ROOT"/mkdir.arrived.* | wc -l | tr -d ' ')" -eq 2 ]   # the race really happened
+    [ "$ra" -eq 0 ]
+    [ "$rb" -eq 0 ]
+    run grep -E 'unavailable|unslotted' "$IO/a.err" "$IO/b.err"
+    echo "$output"
+    [ "$status" -ne 0 ]
+    _no_overlap a b
+    [ "$(grep -c ' acquired pool=xcode ' "$LOG")" -eq 2 ]
+}

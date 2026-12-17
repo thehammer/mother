@@ -18,8 +18,9 @@
 #
 # On-disk layout, all under ${RUNNER_DIR:-<root>/runner}/heavy-slots/ (<root> = MOTHER_ROOT, else
 # MOTHER_LIVE_ROOT, else ~/.mother); nothing is written anywhere else:
-#   <pool>/slot-<i>/owner      a held slot, i = 1..limit (acquire = `mkdir` of the lowest free index, so
-#                              two acquirers can never both get the N-th slot). owner = one TAB-separated
+#   <pool>/slot-<i>/owner      a held slot, i = 1..limit (acquire = `mkdir` of the lowest free index, then an
+#                              O_EXCL create of owner, which decides the winner because uutils `mkdir` is not
+#                              exclusive; so two acquirers can never both get the N-th slot). owner = one TAB-separated
 #                              line: pid lstart epoch class job_id label (pid = the helper's own pid,
 #                              lstart = mother_proc_start: `ps -o lstart=` with TZ/locale pinned on
 #                              macOS, `proc:<starttime>` from /proc on Linux; job_id = MOTHER_JOB_ID or -)
@@ -181,6 +182,19 @@ _heavy_log() {
     return 0
 }
 
+# _heavy_excl_write <file> <text> — create <file> holding <text>, only if it does not exist yet (O_EXCL via
+# bash's noclobber, a builtin; no fork). `mkdir` alone is not exclusive: uutils coreutils (GitHub's
+# ubuntu-latest) reports success to BOTH of two racing `mkdir`s of one path, so after a mkdir this create
+# is what decides who owns a slot or the mutex. 1 when the file exists or cannot be written.
+_heavy_excl_write() {
+    local rc=0
+    case $- in
+        *C*) printf '%s' "$2" >"$1" 2>/dev/null || rc=1 ;;
+        *)   set -C; printf '%s' "$2" >"$1" 2>/dev/null || rc=1; set +C ;;
+    esac
+    return "$rc"
+}
+
 # _heavy_rmslot <dir> — remove a slot/mutex dir holding (at most) its owner file. Never recursive.
 _heavy_rmslot() {
     rm -f "$1/owner" 2>/dev/null
@@ -198,11 +212,10 @@ _heavy_mutex_take() {
     deadline=$((start + 2))
     while :; do
         if mkdir "$m" 2>/dev/null; then
-            if _heavy_owner_line reclaim - >"$m/owner" 2>/dev/null; then
-                return 0
-            fi
-            _heavy_rmslot "$m"
-            return 1
+            _heavy_excl_write "$m/owner" "$(_heavy_owner_line reclaim -)" && return 0
+            # An owner already there: we lost a racing mkdir (see _heavy_excl_write); the mutex is busy.
+            # None: we cannot write it. rmdir only, so a co-winner's owner is never deleted.
+            [ -e "$m/owner" ] || { rmdir "$m" 2>/dev/null; return 1; }
         fi
         [ -d "$m" ] || return 1
         line=$(_heavy_read "$m/owner")
@@ -371,13 +384,19 @@ _heavy_try_acquire() {
         slot="$pdir/slot-$i"
         mrc=0; _heavy_mkslot "$pdir" "$slot" || mrc=$?
         if [ "$mrc" -eq 0 ]; then
-            if printf '%s' "$line" >"$slot/owner" 2>/dev/null; then
+            if _heavy_excl_write "$slot/owner" "$line"; then
                 HS_SLOT="$slot"
                 return 0
             fi
-            # Reclaimed out from under us (dir gone): try again later. Otherwise the disk is the problem.
+            if [ -e "$slot/owner" ]; then
+                # Another acquirer's mkdir "succeeded" too and its owner landed first: the slot is held.
+                i=$((i + 1))
+                continue
+            fi
+            # Reclaimed out from under us (dir gone): try again later. Otherwise the disk is the problem
+            # (rmdir only: never delete an owner a co-winner may be writing).
             [ -d "$slot" ] || return 1
-            _heavy_rmslot "$slot"
+            rmdir "$slot" 2>/dev/null
             HS_REASON="cannot write $slot/owner"
             return 2
         fi
