@@ -489,7 +489,7 @@ _start_stall_watchdog() {
     _stop_stall_watchdog
     local self="$_MOTHER_SELF/mother-runner"
     (
-        nohup "$self" --stall-watchdog "$$" </dev/null >>"$RUNNER_DIR/runner.log" 2>&1 &
+        nohup "$self" --stall-watchdog "$$" </dev/null >>"$RUNNER_DIR/runner.log" 2>&1 3>&- &
         wpid=$!
         printf '%s %s\n' "$wpid" "$(_proc_start "$wpid")" > "$STALL_WATCHDOG_PIDFILE.tmp.$$" \
             && mv "$STALL_WATCHDOG_PIDFILE.tmp.$$" "$STALL_WATCHDOG_PIDFILE"
