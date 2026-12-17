@@ -79,6 +79,14 @@ When delegating to Redd / Marty / Perri via the Task tool, use:
 - Fix helpers and tools at the source, not with workarounds
 - Method visibility ordering: public first, then protected, then private
 
+### Heavy local commands
+Heavy local commands (`xcodebuild`, `swift test`/`swift build`, big `cargo`
+builds, archives) must go through the turnstile so they take turns on the
+machine: `mother heavy xcode -- xcodebuild ...`, `mother heavy swift -- swift test`,
+`mother heavy rust -- cargo test`, `mother heavy heavy -- <cmd>`. If it prints
+`waiting for heavy slot`, wait; do not kill other holders. Exit 75 means the
+slot wait timed out and the command did not run.
+
 ### Filesystem discipline
 - **Never walk `~` or `/Users/<name>`.** On macOS, recursive operations
   (`find ~ ...`, `ls -R ~`, `grep -r ~`, `rg ~`, etc.) cross into
