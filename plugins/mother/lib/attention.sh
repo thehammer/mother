@@ -151,6 +151,26 @@ _attention_drain_items() {
            hint: "no new job starts while draining; `mother undrain` resumes dispatch (or finish `mother upgrade`)"}' "$f" 2>/dev/null
 }
 
+# runner_stalled: the runner's main loop has been in one step longer than MOTHER_RUNNER_STALL_SECS past that
+# step's own bound (lib/runner_loop.sh). Computed live from the loop marker, so it clears the moment the loop
+# moves; the stall watchdog refreshes attention.json on both edges (the loop that normally does is stuck).
+_attention_runner_loop_items() {
+    type mother_runner_loop_read >/dev/null 2>&1 || return 0
+    local now; now=$(date +%s)
+    mother_runner_loop_read "$now"
+    [ "$RL_STATE" = stalled ] || return 0
+    jq -nc --arg phase "$RL_PHASE" --argjson age "$RL_PHASE_AGE" --argjson since "$((now - RL_PHASE_AGE))" \
+        --arg diag "$(_rl_diagnostics)" --argjson pid "$RL_PID" '
+        {kind: "runner_stalled", job_id: "", repo: "", branch: "",
+         reason: ("runner loop stalled in " + $phase + " for " + (($age / 60) | floor | tostring)
+                  + " min: no job is promoted, started, resumed or escalated"),
+         since: ($since | todate),
+         detail: {phase: $phase, stalled_s: $age, runner_pid: $pid,
+                  diagnostics: (if $diag == "" then null else $diag end)},
+         hint: ("mother status; read " + (if $diag == "" then "the stall-*.txt bundle in the runner dir" else $diag end)
+                + "; restart the runner: mother upgrade, or mother daemon stop && mother daemon start")}'
+}
+
 _attention_job_items() {
     local f
     for f in "$JOBS_DIR"/*.json; do
@@ -455,7 +475,8 @@ _attention_supervisor_items() {
 
 # mother_attention_items — print the needs-attention list as a JSON array.
 mother_attention_items() {
-    { _attention_teardown_items
+    { _attention_runner_loop_items
+      _attention_teardown_items
       _attention_residue_items
       _attention_low_disk_items
       _attention_drain_items

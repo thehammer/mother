@@ -518,6 +518,10 @@ def actual_wait(job, now, dl, feed, cfg, n_running, root, enforce=False):
     budget hold is the limiter's: the caller overlays it."""
     dw = job.get("dep_wait") if isinstance(job.get("dep_wait"), dict) else None
     if job.get("state") == "queued":
+        deps = job.get("depends_on")
+        if not (isinstance(deps, list) and any(d for d in deps)) and not (dw or {}).get("dep_id"):
+            # No dependencies: nothing but the runner's promote step holds it (never "dependency ?").
+            return "promote_wait", "queued; the runner promotes it on its next tick"
         reason = (dw or {}).get("reason") or "waiting on dependencies"
         return "dep_wait", str(reason)
     nb = job.get("not_before")

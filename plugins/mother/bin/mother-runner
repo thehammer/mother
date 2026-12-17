@@ -56,6 +56,8 @@ source "$MOTHER_LIB_DIR/state.sh"
 # shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/attention.sh" ]     && source "$MOTHER_LIB_DIR/attention.sh"
 # shellcheck source=/dev/null
+[ -r "$MOTHER_LIB_DIR/runner_loop.sh" ]   && source "$MOTHER_LIB_DIR/runner_loop.sh"
+# shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/status_line.sh" ]   && source "$MOTHER_LIB_DIR/status_line.sh"
 # shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/notify.sh" ]        && source "$MOTHER_LIB_DIR/notify.sh"
@@ -125,6 +127,35 @@ MOTHER_ADHERENCE_REVIEW_TIMEOUT="${MOTHER_ADHERENCE_REVIEW_TIMEOUT:-2400}"
 # Consecutive backstop timeouts (not counted as runs) before the job is flagged instead of retried.
 MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS="${MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS:-5}"
 MOTHER_BROKER_ENABLED="${MOTHER_BROKER_ENABLED:-1}"
+# Runner loop stall watchdog (lib/runner_loop.sh, _stall_watchdog_main): a separate process that reports, once per
+# episode, a loop step that has run longer than MOTHER_RUNNER_STALL_SECS past its own declared bound. It only
+# observes: it never signals the runner.
+MOTHER_RUNNER_STALL_WATCHDOG="${MOTHER_RUNNER_STALL_WATCHDOG:-1}"
+MOTHER_RUNNER_STALL_SECS="${MOTHER_RUNNER_STALL_SECS:-180}"
+MOTHER_RUNNER_STALL_CHECK_SECS="${MOTHER_RUNNER_STALL_CHECK_SECS:-30}"
+# Slack before a ready/queued job's status line says "the runner loop is not ticking" (lib/runner_loop.sh):
+# max(3 polls, 60 s) by default, so an ordinary slow step (a 20 s limiter tick, a slow gh) never trips it.
+# Published as loop-phase's 6th field so every reader uses the runner's value.
+case "${MOTHER_RUNNER_NOT_TICKING_SECS:-}" in
+    ''|*[!0-9]*)
+        MOTHER_RUNNER_NOT_TICKING_SECS=$((3 * ${MOTHER_POLL_INTERVAL:-2}))
+        [ "$MOTHER_RUNNER_NOT_TICKING_SECS" -ge 60 ] || MOTHER_RUNNER_NOT_TICKING_SECS=60 ;;
+esac
+# Bound on one pipeline reviewer (`mother review-phase`), which the loop waits for. review-phase runs up to
+# MOTHER_REVIEW_RATELIMIT_RETRIES + 1 `claude` attempts, each after a rate-limit wait of up to
+# MOTHER_BACKOFF_MAX_S, so the default is derived from those caps: attempts x (max wait +
+# MOTHER_PIPELINE_REVIEW_RUN_S, one reviewer run, default 1500) + 300 s margin = 7500 s at the defaults.
+# MOTHER_PIPELINE_REVIEW_TIMEOUT overrides it.
+_pr_int() { case "${1:-}" in ''|*[!0-9]*) printf '%s' "$2" ;; *) printf '%s' "$1" ;; esac; }
+if [ -n "${MOTHER_PIPELINE_REVIEW_TIMEOUT:-}" ] && [ "$(_pr_int "$MOTHER_PIPELINE_REVIEW_TIMEOUT" x)" != x ]; then
+    MOTHER_PIPELINE_REVIEW_TIMEOUT_SOURCE="env"
+else
+    MOTHER_PIPELINE_REVIEW_TIMEOUT=$(( ($(_pr_int "${MOTHER_REVIEW_RATELIMIT_RETRIES:-}" 2) + 1) \
+        * ($(_pr_int "${MOTHER_BACKOFF_MAX_S:-}" 900) + $(_pr_int "${MOTHER_PIPELINE_REVIEW_RUN_S:-}" 1500)) + 300 ))
+    MOTHER_PIPELINE_REVIEW_TIMEOUT_SOURCE=derived
+fi
+# Bound on one `mother route-failure` / legacy `mother reconcile --auto` / `mother escalate` (they call gh and git).
+MOTHER_FAILURE_ROUTE_TIMEOUT="${MOTHER_FAILURE_ROUTE_TIMEOUT:-600}"
 MOTHER_PIPELINE_ENABLED="${MOTHER_PIPELINE_ENABLED:-1}"
 MOTHER_PIPELINE_CYCLE_CAP="${MOTHER_PIPELINE_CYCLE_CAP:-3}"
 export MOTHER_RETENTION_SWEEP_ENABLED="${MOTHER_RETENTION_SWEEP_ENABLED:-1}"
@@ -133,6 +164,9 @@ export MOTHER_TEMP_ORPHAN_MINUTES="${MOTHER_TEMP_ORPHAN_MINUTES:-60}"
 PIDFILE="$RUNNER_DIR/runner.pid"
 CHILDREN_DIR="$RUNNER_DIR/children"
 BROKER_PIDFILE="$RUNNER_DIR/broker.pid"
+STALL_WATCHDOG_PIDFILE="$RUNNER_DIR/stall-watchdog.pid"
+LOOP_PHASE_FILE="$RUNNER_DIR/loop-phase"
+LOOP_TICK_FILE="$RUNNER_DIR/loop-tick.ts"
 COORD_PIDFILE="$RUNNER_DIR/coord.pid"
 WORKER_PIDFILE="$RUNNER_DIR/worker-local.pid"
 DISPATCH_DIR="$RUNNER_DIR/dispatch"
@@ -192,9 +226,11 @@ _publish_effective_config() {
         --arg c "$MOTHER_CONCURRENCY" --arg src "$MOTHER_CONCURRENCY_SOURCE" \
         --arg mf "$MOTHER_MIN_FREE_GB" --arg mfsrc "$MOTHER_MIN_FREE_GB_SOURCE" \
         --arg dm "$MOTHER_DISPATCH_MODE" --arg dmsrc "$MOTHER_DISPATCH_MODE_SOURCE" \
+        --argjson prt "$MOTHER_PIPELINE_REVIEW_TIMEOUT" --arg prtsrc "$MOTHER_PIPELINE_REVIEW_TIMEOUT_SOURCE" \
         '{pid: $pid, started_at: $at, concurrency: ($c | tonumber? // $c), concurrency_source: $src,
           min_free_gb: ($mf | tonumber? // $mf), min_free_gb_source: $mfsrc,
-          dispatch_mode: $dm, dispatch_mode_source: $dmsrc}')"
+          dispatch_mode: $dm, dispatch_mode_source: $dmsrc,
+          pipeline_review_timeout_s: $prt, pipeline_review_timeout_source: $prtsrc}')"
 }
 
 _remove_pidfile() {
@@ -417,6 +453,270 @@ _reap_broker() {
     [ "$_BROKER_BACKOFF" -gt 30 ] && _BROKER_BACKOFF=30
 }
 
+# ---------- runner loop phase marker + stall watchdog ----------
+#
+# `_loop` names each step in $LOOP_PHASE_FILE before running it, and stamps $LOOP_TICK_FILE after each full
+# iteration (format: lib/runner_loop.sh). A step with its own bound (adherence review, pipeline review, failure
+# routing, backup, progress, limiter, gc) re-marks a sub-phase with that bound as its budget, so the watchdog
+# only reports a step that has outrun its own bound by MOTHER_RUNNER_STALL_SECS.
+#
+# Cost (the loop runs every MOTHER_POLL_INTERVAL): no fork. The epoch comes from bash's own $SECONDS against
+# one `date +%s` taken when the loop starts, and the marker is a single small `>` write (a reader that
+# catches it half-written reads "unknown" once; a `mv` would cost a fork per step).
+_LOOP_ACTIVE=0
+_LOOP_TEST_HOOKS=0
+_LOOP_EPOCH0=0
+_LOOP_SECS0=0
+
+_loop_phase() {
+    [ "$_LOOP_ACTIVE" = 1 ] || return 0
+    { printf '%s %s %s %s %s %s\n' "$1" "$((_LOOP_EPOCH0 + SECONDS - _LOOP_SECS0))" "${2:-0}" \
+        "$MOTHER_POLL_INTERVAL" "$MOTHER_RUNNER_STALL_SECS" "$MOTHER_RUNNER_NOT_TICKING_SECS" > "$LOOP_PHASE_FILE"; } 2>/dev/null
+    [ "$_LOOP_TEST_HOOKS" = 1 ] && _loop_test_hooks "$1"
+    return 0
+}
+
+_loop_tick_done() {
+    [ "$_LOOP_ACTIVE" = 1 ] || return 0
+    { printf '%s\n' "$((_LOOP_EPOCH0 + SECONDS - _LOOP_SECS0))" > "$LOOP_TICK_FILE"; } 2>/dev/null
+    return 0
+}
+
+# Test-only (MOTHER_TEST_ROOT=1): MOTHER_TEST_LOOP_PHASE_TRACE=<file> records every phase entered;
+# $RUNNER_DIR/test-loop-block naming a phase blocks the loop in that phase while the file exists.
+_loop_test_hooks() {
+    [ -n "${MOTHER_TEST_LOOP_PHASE_TRACE:-}" ] && printf '%s\n' "$1" >> "$MOTHER_TEST_LOOP_PHASE_TRACE"
+    local blk=""
+    [ -f "$RUNNER_DIR/test-loop-block" ] && read -r blk < "$RUNNER_DIR/test-loop-block" 2>/dev/null
+    if [ -n "$blk" ] && [ "$blk" = "$1" ]; then
+        while [ -f "$RUNNER_DIR/test-loop-block" ] && [ "$SHUTDOWN" -eq 0 ]; do sleep 0.2; done
+    fi
+    return 0
+}
+
+# _stall_watchdog_alive -> 0 when the recorded watchdog pid is alive and is the process we started
+# (pid file "<pid> <lstart>"; a reused pid has another start time).
+_stall_watchdog_alive() {
+    local pid="" rec=""
+    [ -r "$STALL_WATCHDOG_PIDFILE" ] || return 1
+    read -r pid rec < "$STALL_WATCHDOG_PIDFILE" 2>/dev/null
+    _rl_int "$pid" && kill -0 "$pid" 2>/dev/null && [ -n "$rec" ] && [ "$(_proc_start "$pid")" = "$rec" ]
+}
+
+# The watchdog is double-forked so it is never a child of the runner: a long-lived child keeps bash's
+# waitpid(-1) blocking, and the stall this watches for was a runner stuck in wait4 with only its broker
+# (a long-lived child) left. Single instance: a recorded live watchdog is stopped first (exact pid).
+_start_stall_watchdog() {
+    [ "$MOTHER_RUNNER_STALL_WATCHDOG" = "1" ] || return 0
+    _stop_stall_watchdog
+    local self="$_MOTHER_SELF/mother-runner"
+    (
+        nohup "$self" --stall-watchdog "$$" </dev/null >>"$RUNNER_DIR/runner.log" 2>&1 3>&- &
+        wpid=$!
+        printf '%s %s\n' "$wpid" "$(_proc_start "$wpid")" > "$STALL_WATCHDOG_PIDFILE.tmp.$$" \
+            && mv "$STALL_WATCHDOG_PIDFILE.tmp.$$" "$STALL_WATCHDOG_PIDFILE"
+    ) >/dev/null 2>&1
+    local pid=""
+    read -r pid _ < "$STALL_WATCHDOG_PIDFILE" 2>/dev/null
+    _log "started stall watchdog (pid ${pid:-?}, threshold ${MOTHER_RUNNER_STALL_SECS}s past a step's bound, check every ${MOTHER_RUNNER_STALL_CHECK_SECS}s)"
+}
+
+_stop_stall_watchdog() {
+    local pid=""
+    if _stall_watchdog_alive; then
+        read -r pid _ < "$STALL_WATCHDOG_PIDFILE" 2>/dev/null
+        kill -TERM "$pid" 2>/dev/null || true
+    fi
+    rm -f "$STALL_WATCHDOG_PIDFILE"
+}
+
+# _stall_children <runner_pid> -> "pid:name pid:name ..." of the runner's direct children (command names only).
+_stall_children() {
+    local k out=""
+    for k in $(pgrep -P "$1" 2>/dev/null); do
+        out="$out $k:$(ps -o comm= -p "$k" 2>/dev/null | sed 's|.*/||')"
+    done
+    printf '%s' "${out# }"
+}
+
+# _stall_bundle <runner_pid> <file> — diagnostics for one stall episode, capped at 200 KB. Process command
+# NAMES only (worker argv can carry a plan), open-file paths (never contents), a kernel/stack view. No env,
+# no job documents, no logs.
+_stall_bundle() {
+    local rpid="$1" file="$2" tmp="$2.tmp.$$" t
+    t=$(mktemp "${TMPDIR:-/tmp}/mother-stall.XXXXXX") || t=""
+    {
+        echo "mother runner stall diagnostics"
+        echo "written:      $(_iso_now)"
+        echo "runner pid:   $rpid"
+        echo "phase:        $RL_PHASE (running ${RL_PHASE_AGE}s, step bound ${RL_BUDGET}s, threshold ${RL_STALL_SECS}s)"
+        echo "last tick:    $( [ "$RL_TICK_AGE" -ge 0 ] && echo "${RL_TICK_AGE}s ago" || echo never)"
+        echo "loop-phase:   $(head -c 200 "$LOOP_PHASE_FILE" 2>/dev/null)"
+        echo
+        echo "== process tree (runner and descendants; command names only)"
+        ps -o pid=,ppid=,pgid=,stat=,etime=,wchan=,comm= -p "$rpid" 2>/dev/null
+        local k
+        for k in $(_descendant_pids "$rpid"); do
+            ps -o pid=,ppid=,pgid=,stat=,etime=,wchan=,comm= -p "$k" 2>/dev/null
+        done
+        echo
+        echo "== open files of the runner (lsof, first 40 lines)"
+        if command -v lsof >/dev/null 2>&1 && [ -n "$t" ]; then
+            _bounded_run 15 "$t" lsof -n -P -p "$rpid" || echo "(lsof exited $?)"
+            head -40 "$t"
+        else
+            echo "(lsof unavailable)"
+        fi
+        echo
+        echo "== stack"
+        if command -v sample >/dev/null 2>&1 && [ -n "$t" ]; then
+            : > "$t"
+            _bounded_run 20 - sample "$rpid" 2 -file "$t" || echo "(sample exited $?)"
+            head -c 150000 "$t"
+        elif [ -r "/proc/$rpid/wchan" ]; then
+            echo "wchan: $(cat "/proc/$rpid/wchan" 2>/dev/null)"
+            grep -E '^(State|SigQ|SigBlk|SigCgt):' "/proc/$rpid/status" 2>/dev/null
+            cat "/proc/$rpid/stack" 2>/dev/null || echo "(/proc/$rpid/stack not readable)"
+        else
+            echo "(no stack sampler available)"
+        fi
+    } 2>/dev/null | head -c 204800 > "$tmp"
+    mv "$tmp" "$file" 2>/dev/null || rm -f "$tmp"
+    [ -n "$t" ] && rm -f "$t"
+}
+
+_stall_event() {
+    local kind="$1" detail="$2" line
+    line=$(jq -nc --arg ts "$(_iso_now)" --arg kind "$kind" --argjson d "$detail" '{ts: $ts, kind: $kind, detail: $d}') || return 0
+    printf '%s\n' "$line" >> "$RUNNER_DIR/runner-events.jsonl" 2>/dev/null || true
+}
+
+# The watchdog's clock. MOTHER_TEST_NOW (an epoch) replaces it, only under MOTHER_TEST_ROOT=1.
+_stall_now() {
+    if [ "${MOTHER_TEST_ROOT:-0}" = "1" ] && _rl_int "${MOTHER_TEST_NOW:-}"; then
+        printf '%s\n' "$MOTHER_TEST_NOW"
+    else
+        date +%s
+    fi
+}
+
+# Keep the newest MOTHER_RUNNER_STALL_KEEP (10) stall-<epoch>.txt bundles. Each is capped at 200 KB, so the
+# set stays under about 2 MB.
+_stall_prune_bundles() {
+    local keep="${MOTHER_RUNNER_STALL_KEEP:-10}" e n=0
+    _rl_int "$keep" || keep=10
+    for e in $(find "$RUNNER_DIR" -maxdepth 1 -type f -name 'stall-*.txt' 2>/dev/null \
+                | sed -n 's|.*/stall-\([0-9][0-9]*\)\.txt$|\1|p' | sort -rn); do
+        n=$((n + 1))
+        [ "$n" -le "$keep" ] || rm -f "$RUNNER_DIR/stall-$e.txt"
+    done
+}
+
+# Rewrite status-lines.json from the watchdog. The broker serves each job's status line from that file and
+# only the loop writes it, so without this a stalled loop leaves the app showing pre-stall labels (and no line
+# for a job queued since). Runs as its own bounded process (no limiter call: `--stall-status-lines`) so a slow
+# write can never wedge the watchdog. Atomic (the writer's _atomic_write).
+_stall_refresh_status_lines() {
+    type mother_job_status_json >/dev/null 2>&1 || return 0
+    _bounded_run "${MOTHER_RUNNER_STALL_LINES_TIMEOUT:-60}" - "$_MOTHER_SELF/mother-runner" --stall-status-lines \
+        || _log "stall watchdog: status-lines refresh failed or timed out"
+    return 0
+}
+
+# _stall_check <runner_pid> — one watchdog pass. Reads and writes files only: never signals anything.
+#
+#   * A stall is raised only after TWO consecutive passes read the same stuck step (keyed on the step's start
+#     epoch), and once per episode; it clears when the loop moves again.
+#   * A pass that starts more than 3 check intervals (at least 10 s) after the previous pass ended is skipped:
+#     the watchdog itself was not running (host sleep), so a phase epoch that looks hours old says nothing yet.
+#   * While a raised stall lasts, every pass rewrites status-lines.json (and once more on recovery).
+#
+# Between passes the state lives in $RUNNER_DIR/stall-watchdog.state: `<last_pass_end> <pending_since> <count>`.
+_stall_check() {
+    local rpid="$1" now marker="$RUNNER_DIR/runner-stalled.json" state="$RUNNER_DIR/stall-watchdog.state"
+    local phase_since prev kids bundle last_end="" pend="" cnt="" gap limit
+    now=$(_stall_now)
+    [ -r "$state" ] && read -r last_end pend cnt _ < "$state" 2>/dev/null
+    _rl_int "$cnt" || cnt=0
+    _rl_int "$pend" || pend=0
+    limit=$((3 * MOTHER_RUNNER_STALL_CHECK_SECS)); [ "$limit" -ge 10 ] || limit=10
+    if _rl_int "$last_end" && gap=$((now - last_end)) && [ "$gap" -gt "$limit" ]; then
+        _log "stall watchdog: skipped a pass (${gap}s since the previous one, more than ${limit}s: the host was likely asleep)"
+        _stall_state_write 0 0
+        return 0
+    fi
+    mother_runner_loop_read "$now"
+    if [ "$RL_STATE" = stalled ]; then
+        phase_since=$((now - RL_PHASE_AGE))
+        prev=$(jq -r '.phase_since // ""' "$marker" 2>/dev/null) || prev=""
+        if [ "$prev" = "$phase_since" ]; then
+            # Raised already: keep the app's status lines honest.
+            _stall_refresh_status_lines
+            _stall_state_write "$phase_since" 2
+            return 0
+        fi
+        if [ "$pend" = "$phase_since" ]; then cnt=$((cnt + 1)); else cnt=1; fi
+        if [ "$cnt" -lt 2 ]; then
+            _stall_state_write "$phase_since" "$cnt"
+            return 0
+        fi
+        kids=$(_stall_children "$rpid")
+        bundle="$RUNNER_DIR/stall-$now.txt"
+        _log "runner stalled: phase=$RL_PHASE for ${RL_PHASE_AGE}s, children: ${kids:-none}"
+        # Marker, event, attention and status lines first: the bundle (lsof, a 2 s stack sample) takes a few seconds.
+        _atomic_write "$marker" "$(jq -nc --arg since "$(_iso_now)" --arg phase "$RL_PHASE" \
+            --argjson ps "$phase_since" --argjson s "$RL_PHASE_AGE" --arg b "$bundle" --argjson pid "$rpid" \
+            --arg kids "$kids" \
+            '{since: $since, phase: $phase, phase_since: $ps, stalled_s: $s, bundle: $b, runner_pid: $pid, children: $kids}')"
+        _stall_event runner_stalled "$(jq -nc --arg p "$RL_PHASE" --argjson s "$RL_PHASE_AGE" --arg b "$bundle" \
+            '{phase: $p, stalled_s: $s, bundle: $b}')"
+        # The loop that normally refreshes attention.json and status-lines.json is the one that stopped.
+        type mother_attention_write >/dev/null 2>&1 && mother_attention_write 2>/dev/null
+        _stall_refresh_status_lines
+        _stall_bundle "$rpid" "$bundle"
+        _stall_prune_bundles
+        _stall_state_write "$phase_since" 2
+        return 0
+    fi
+    if [ "$RL_STATE" = healthy ] && [ -f "$marker" ]; then
+        prev=$(jq -r '.phase // "?"' "$marker" 2>/dev/null) || prev="?"
+        rm -f "$marker"
+        _log "runner loop resumed (was stalled in $prev; now in $RL_PHASE)"
+        _stall_event runner_resumed "$(jq -nc --arg p "$prev" '{stalled_phase: $p}')"
+        type mother_attention_write >/dev/null 2>&1 && mother_attention_write 2>/dev/null
+        _stall_refresh_status_lines
+    fi
+    _stall_state_write 0 0
+    return 0
+}
+
+# _stall_state_write <pending_since> <count> — record the end of this pass (the watchdog clock) for the next one.
+_stall_state_write() {
+    local tmp="$RUNNER_DIR/stall-watchdog.state.tmp.$$"
+    if ! { printf '%s %s %s\n' "$(_stall_now)" "$1" "$2" > "$tmp" && mv "$tmp" "$RUNNER_DIR/stall-watchdog.state"; } 2>/dev/null; then
+        rm -f "$tmp"
+    fi
+}
+
+# _stall_watchdog_main <runner_pid> — the watchdog process (`mother-runner --stall-watchdog <pid>`). Exits when
+# the runner is gone (its pid dead, or runner.pid no longer naming it) or on TERM.
+_stall_watchdog_main() {
+    local rpid="${1:-}" cur="" sp=""
+    _rl_int "$rpid" || exit 2
+    rm -f "$RUNNER_DIR/stall-watchdog.state"   # a previous watchdog's pass times say nothing about this one
+    trap 'kill "$sp" 2>/dev/null; exit 0' TERM INT
+    while kill -0 "$rpid" 2>/dev/null; do
+        cur=""
+        read -r cur < "$PIDFILE" 2>/dev/null
+        [ "$cur" = "$rpid" ] || break
+        _stall_check "$rpid"
+        sleep "$MOTHER_RUNNER_STALL_CHECK_SECS" &
+        sp=$!
+        wait "$sp" 2>/dev/null
+    done
+    exit 0
+}
+
 # ---------- coordinator + local worker supervision (cluster P1-5) ----------
 #
 # With MOTHER_DISPATCH_MODE=worker (or for a job with dispatch_via "worker") jobs do not get a forked
@@ -600,12 +900,14 @@ _reap_local_worker() {
 _WORKER_CONN_PASS=""
 _worker_connected() {
     if [ -z "$_WORKER_CONN_PASS" ]; then
-        if "$MOTHER_BIN_DIR/mother-coord" --status-json 2>/dev/null \
-            | jq -e '[.workers[]? | select(.connected == true)] | length > 0' >/dev/null 2>&1; then
+        local st; st=$(mktemp "${TMPDIR:-/tmp}/mother-coord-st.XXXXXX") || st=/dev/null
+        _bounded_run 10 "$st" "$MOTHER_BIN_DIR/mother-coord" --status-json || true
+        if jq -e '[.workers[]? | select(.connected == true)] | length > 0' "$st" >/dev/null 2>&1; then
             _WORKER_CONN_PASS=yes
         else
             _WORKER_CONN_PASS=no
         fi
+        [ "$st" = /dev/null ] || rm -f "$st"
     fi
     [ "$_WORKER_CONN_PASS" = "yes" ]
 }
@@ -1025,6 +1327,7 @@ _lowdisk_gc() {
     if [ $((now - last)) -ge "${MOTHER_LOWDISK_GC_INTERVAL:-600}" ]; then
         echo "$now" > "$marker"
         _log "low disk: running hygiene sweep (mother gc)"
+        _loop_phase gc "$((MOTHER_GC_TIMEOUT + 30))"
         _run_gc_bounded
     fi
 }
@@ -1613,6 +1916,7 @@ _maybe_backup() {
     case "$last" in ''|*[!0-9]*) last=0 ;; esac
     [ $((now - last)) -ge "$MOTHER_BACKUP_INTERVAL" ] || return 0
     echo "$now" > "$marker"
+    _loop_phase backup "$((MOTHER_BACKUP_TIMEOUT + 30))"
     local timeout_flag="$RUNNER_DIR/backup-timed-out.flag"
     rm -f "$timeout_flag"
     (
@@ -1703,6 +2007,7 @@ _maybe_progress_tick() {
     last=$(_read_epoch_marker "$marker")
     [ $((now - last)) -ge "$MOTHER_PROGRESS_INTERVAL" ] || return 0
     echo "$now" > "$marker"
+    _loop_phase progress "$((2 * MOTHER_PROGRESS_TIMEOUT + 30))"
 
     local cal_marker="$RUNNER_DIR/last-progress-calibrate.ts" cal_last
     cal_last=$(_read_epoch_marker "$cal_marker")
@@ -1716,13 +2021,13 @@ _maybe_progress_tick() {
 
 # ---------- status lines (for clients that do not shell out per job) ----------
 
-# _write_status_lines: publish $RUNNER_DIR/status-lines.json = {updated_at, jobs: {<id>: <status object>}}
+# _write_status_lines [noblock]: publish $RUNNER_DIR/status-lines.json = {updated_at, jobs: {<id>: <status object>}}
 # for every non-terminal job, plus terminal jobs that still have a live supervisor (the ones the
 # "supervisor outlived the job" warning is about). The object is lib/status_line.sh's own derivation,
 # the same one `mother list` and `mother status <id>` print. A pure read of local state: no gh, and it
 # never writes a job document. The broker overlays it onto its snapshot records.
 _write_status_lines() {
-    local f jf id block="null" tmp lines_file now_iso seen=" " cf jid
+    local noblock="${1:-}" f jf id block="null" tmp lines_file now_iso seen=" " cf jid
     lines_file=$(mktemp "${TMPDIR:-/tmp}/mother-status-lines.XXXXXX" 2>/dev/null) || return 1
     local jobs_list
     jobs_list=$(jq -r 'select(.state != "succeeded" and .state != "failed" and .state != "cancelled") | input_filename' \
@@ -1734,8 +2039,14 @@ _write_status_lines() {
         [ -n "$jid" ] && [ -f "$JOBS_DIR/$jid.json" ] || continue
         jobs_list="$jobs_list"$'\n'"$JOBS_DIR/$jid.json"
     done
-    if [ -n "$jobs_list" ] && [ -n "$(jq -r 'select(.state == "ready" or .state == "queued") | .id' $(printf '%s\n' "$jobs_list" | sort -u) 2>/dev/null | head -1)" ]; then
-        block=$("$MOTHER_BIN_DIR/mother-limiter" status --json --root "$MOTHER_ROOT" 2>/dev/null </dev/null) || block="null"
+    if [ "$noblock" != noblock ] && [ -n "$jobs_list" ] && [ -n "$(jq -r 'select(.state == "ready" or .state == "queued") | .id' $(printf '%s\n' "$jobs_list" | sort -u) 2>/dev/null | head -1)" ]; then
+        local bout; bout=$(mktemp "${TMPDIR:-/tmp}/mother-limiter-st.XXXXXX") || bout=/dev/null
+        if _bounded_run "$MOTHER_LIMITER_TIMEOUT" "$bout" "$MOTHER_BIN_DIR/mother-limiter" status --json --root "$MOTHER_ROOT"; then
+            block=$(cat "$bout" 2>/dev/null) || block="null"
+        else
+            block="null"
+        fi
+        [ "$bout" = /dev/null ] || rm -f "$bout"
         printf '%s' "$block" | jq -e 'type == "object" and .v == 1' >/dev/null 2>&1 || block="null"
     fi
     mother_supervisor_index_load
@@ -2369,8 +2680,11 @@ _auto_escalate_failed() {
             # status here would be the while loop's, not route-failure's) so a
             # non-zero exit — e.g. `mother` calling _die on a jq update
             # failure — is actually seen below.
-            route_out=$("$MOTHER_BIN_DIR/mother" route-failure "$id" 2>&1)
-            route_rc=$?
+            _loop_phase failure_route "$((MOTHER_FAILURE_ROUTE_TIMEOUT + 30))"
+            route_rc=0
+            route_out=$(_failure_route_bounded route-failure "$id") || route_rc=$?
+            [ "$route_rc" -eq 137 ] && route_out="${route_out:+$route_out
+}route-failure timed out after ${MOTHER_FAILURE_ROUTE_TIMEOUT}s (MOTHER_FAILURE_ROUTE_TIMEOUT)"
             [ -n "$route_out" ] && printf '%s\n' "$route_out" | while read -r line; do _log "route-failure: $line"; done
             if [ "$route_rc" -ne 0 ]; then
                 # route-failure errored out instead of deliberately leaving the
@@ -2393,8 +2707,10 @@ _auto_escalate_failed() {
         [ "$esc_count" -lt 2 ] || continue
 
         if [ "${MOTHER_RECONCILE_ENABLED:-1}" = "1" ]; then
-            "$MOTHER_BIN_DIR/mother" reconcile "$id" --auto >/dev/null 2>&1
-            reconcile_rc=$?
+            _loop_phase failure_route "$((MOTHER_FAILURE_ROUTE_TIMEOUT + 30))"
+            reconcile_rc=0
+            _failure_route_bounded reconcile "$id" --auto >/dev/null || reconcile_rc=$?
+            [ "$reconcile_rc" -ne 137 ] || _log "reconcile --auto for $id timed out after ${MOTHER_FAILURE_ROUTE_TIMEOUT}s — escalating as when nothing was adopted"
             if [ "$reconcile_rc" -eq 0 ]; then
                 _log "reconciled $id instead of escalating (mother reconcile --auto found a verified PR)"
                 continue
@@ -2402,8 +2718,21 @@ _auto_escalate_failed() {
         fi
 
         _log "auto-escalating $id (escalation_count=$esc_count)"
-        "$MOTHER_BIN_DIR/mother" escalate "$id" 2>&1 | while read -r line; do _log "escalate: $line"; done
+        _loop_phase failure_route "$((MOTHER_FAILURE_ROUTE_TIMEOUT + 30))"
+        _failure_route_bounded escalate "$id" | while read -r line; do _log "escalate: $line"; done
     done
+}
+
+# _failure_route_bounded <mother-subcommand> [args...] — `mother <subcommand>` (stdout+stderr on stdout) under
+# MOTHER_FAILURE_ROUTE_TIMEOUT: route-failure / reconcile / escalate call gh and git, and the loop waits for
+# them. Returns the command's status, or 137 when the bound killed it.
+_failure_route_bounded() {
+    local out rc=0
+    out=$(mktemp "${TMPDIR:-/tmp}/mother-route.XXXXXX") || return 1
+    _bounded_run "$MOTHER_FAILURE_ROUTE_TIMEOUT" "$out" sh -c 'exec "$@" 2>&1' sh "$MOTHER_BIN_DIR/mother" "$@" || rc=$?
+    cat "$out"
+    rm -f "$out"
+    return "$rc"
 }
 
 # ---------- adherence loop ----------
@@ -2601,6 +2930,7 @@ _run_adherence_pending() {
             # folded into stdout by the inner `sh` (same pid, via exec) so nothing is lost.
             local review_out review_rc=0
             review_out=$(mktemp "${TMPDIR:-/tmp}/mother-adherence.XXXXXX")
+            _loop_phase adherence_review "$((MOTHER_ADHERENCE_REVIEW_TIMEOUT + 30))"
             _bounded_run "${MOTHER_ADHERENCE_REVIEW_TIMEOUT}" "$review_out" \
                 sh -c 'exec "$@" 2>&1' sh "$MOTHER_BIN_DIR/mother" adherence-review "$id" || review_rc=$?
             while read -r line; do _log "adherence: $line"; done < "$review_out"
@@ -2713,6 +3043,21 @@ _pipeline_first_pending_agent() {
     printf 'cody\n'
 }
 
+# _pipeline_review_incomplete <id> <cycle> <reviewers without a review> — hold a pipeline job whose review
+# cycle produced no review at all: awaiting / pipeline_blocked, needs_attention review_incomplete.
+_pipeline_review_incomplete() {
+    local id="$1" cycle="$2" names="$3" now note="no reviewer produced a review"
+    now=$(_iso_now)
+    _log "pipeline: $id: $note (cycle $cycle: $names) — blocking for a human (review_incomplete)"
+    _job_update "$id" ".state = \"awaiting\" | .activity = \"pipeline_blocked\" | .pipeline.phase = \"blocked\" | .paused_at = \"$now\"
+        | .needs_attention = $(jq -nc --arg note "$note" --arg since "$now" '{reason: "review_incomplete", note: $note, since: $since}')"
+    _append_event "$id" "review_cycle_completed" \
+        "$(jq -nc --argjson cycle "$cycle" '{cycle: $cycle, decision: "review_incomplete", findings_count: 0}')"
+    _append_event "$id" "pipeline_blocked" \
+        "$(jq -nc --arg note "$note" --arg r "$names" \
+            '{reason: "review_incomplete", note: $note, reviewers: ($r | split(" ") | map(select(. != "")))}')"
+}
+
 # _run_pipeline_review <id> <job_file>
 # Run the concurrent review phase for a pipeline job at phase=review.
 # Must be called while the pipeline driver lock is held.
@@ -2752,23 +3097,54 @@ _run_pipeline_review() {
     # Spawn all reviewers in parallel — each writes to its own
     # .pipeline.reviewer_findings.<reviewer> slot (W3 per-slot writes are
     # isolated, so concurrent writers cannot clobber each other).
-    local review_log pids r
+    # Each reviewer runs under _bounded_run (MOTHER_PIPELINE_REVIEW_TIMEOUT): the loop waits for them, so a
+    # reviewer that never exits would otherwise stop the whole runner. The per-reviewer flag file says the
+    # bound (not the reviewer) ended it.
+    local review_log pids r tdir n=0
     review_log="$LOGS_DIR/$id.pipeline-review.log"
+    tdir=$(mktemp -d "${TMPDIR:-/tmp}/mother-review.XXXXXX") || tdir=""
     pids=""
     for r in $reviewers; do
+        n=$((n + 1))
         _log "pipeline: $id: spawning reviewer $r"
-        "$MOTHER_BIN_DIR/mother" review-phase "$id" --reviewer "$r" \
-            >>"$review_log" 2>&1 &
-        pids="$pids $!"
+        (
+            rc=0
+            # shellcheck disable=SC2016  # $0..$3 expand in the inner sh, not here
+            _bounded_run "$MOTHER_PIPELINE_REVIEW_TIMEOUT" - \
+                sh -c 'exec "$0" review-phase "$1" --reviewer "$2" >>"$3" 2>&1' \
+                "$MOTHER_BIN_DIR/mother" "$id" "$r" "$review_log" || rc=$?
+            [ "$rc" -eq 137 ] && [ -n "$tdir" ] && : > "$tdir/$n"
+            exit "$rc"
+        ) &
+        pids="$pids $!:$n:$r"
     done
 
     # Wait for all reviewers. A reviewer returning 2 (parse error per W3) is
     # tolerated: logged, treated as no findings for that slot, review continues.
-    local p
+    # A reviewer cut at the bound is tolerated the same way. review-phase exits 0
+    # only after it recorded a parsable review, so `reviewed` counts real reviews.
+    _loop_phase pipeline_review "$((MOTHER_PIPELINE_REVIEW_TIMEOUT + 30))"
+    local p pn reviewed=0 no_review=""
     for p in $pids; do
-        wait "$p" 2>/dev/null \
-            || _log "pipeline: $id: a reviewer returned non-zero (tolerated — treated as no findings)"
+        pn="${p#*:}"
+        if wait "${p%%:*}" 2>/dev/null; then
+            reviewed=$((reviewed + 1))
+            continue
+        elif [ -n "$tdir" ] && [ -e "$tdir/${pn%%:*}" ]; then
+            _log "pipeline: $id: reviewer ${pn#*:} timed out after ${MOTHER_PIPELINE_REVIEW_TIMEOUT}s (treated as no findings)"
+        else
+            _log "pipeline: $id: a reviewer returned non-zero (tolerated — treated as no findings)"
+        fi
+        no_review="$no_review ${pn#*:}"
     done
+    [ -n "$tdir" ] && rm -rf "$tdir"
+
+    # No reviewer produced a review this cycle (all timed out or errored): nothing was reviewed, so the
+    # job must not proceed as if the review were clean. Hold it for a human.
+    if [ "$reviewed" -eq 0 ]; then
+        _pipeline_review_incomplete "$id" "${review_cycle:-0}" "${no_review# }"
+        return 0
+    fi
 
     # Merge all per-reviewer findings slots into a single re-id'd array.
     local merged_findings
@@ -3163,48 +3539,56 @@ _dispatch_ready_jobs() {
 }
 
 _loop() {
+    _LOOP_EPOCH0=$(date +%s); _LOOP_SECS0=$SECONDS; _LOOP_ACTIVE=1
+    [ "${MOTHER_TEST_ROOT:-0}" = "1" ] && _LOOP_TEST_HOOKS=1
     while [ "$SHUTDOWN" -eq 0 ]; do
-        _reap_children
-        _reap_broker
-        _worker_path_tick
-        _recover_orphans "$MOTHER_ORPHAN_GRACE"
+        _loop_phase reap_children;    _reap_children
+        _loop_phase reap_broker;      _reap_broker
+        _loop_phase worker_path_tick; _worker_path_tick
+        _loop_phase recover_orphans;  _recover_orphans "$MOTHER_ORPHAN_GRACE"
         # Auto-resume system-paused jobs whose window has rolled over
         # BEFORE _promote_ready, so resumed jobs are eligible for the
         # current tick's spawn budget.
-        _auto_resume_check
+        _loop_phase auto_resume;      _auto_resume_check
         # Auto-escalate failed jobs (before promote_ready so escalated jobs
         # land in ready and are eligible this tick).
-        _auto_escalate_failed
-        _promote_ready
+        _loop_phase auto_escalate;    _auto_escalate_failed
+        _loop_phase promote_ready;    _promote_ready
         # Process adherence-pending jobs (after reaping so fresh succeeded
         # state is visible).
-        _run_adherence_pending
+        _loop_phase adherence_pending; _run_adherence_pending
         # Advance pipeline jobs one step per tick (build-phase transitions,
         # concurrent review, B4 exit decision). After adherence so build-phase
         # succeeded state is fully settled before the driver sees it.
+        _loop_phase pipeline_job
         [ "${MOTHER_PIPELINE_ENABLED:-1}" = "1" ] && _run_pipeline_job
 
-        _dispatch_ready_jobs
-        _maybe_limiter_tick
-        _sync_limiter_holds
+        _loop_phase dispatch;         _dispatch_ready_jobs
+        _loop_phase limiter;          _maybe_limiter_tick
+        _loop_phase holds;            _sync_limiter_holds
 
-        _maybe_backup
-        _maybe_archive
-        _maybe_refresh_attention
-        _maybe_progress_tick
-        _maybe_write_status_lines
-        _notify_awaiting
+        _loop_phase backup;           _maybe_backup
+        _loop_phase archive;          _maybe_archive
+        _loop_phase attention;        _maybe_refresh_attention
+        _loop_phase progress;         _maybe_progress_tick
+        _loop_phase status_lines;     _maybe_write_status_lines
+        _loop_phase notify;           _notify_awaiting
+        _loop_tick_done
         # Sleep in short slices so signal handling is responsive.
+        _loop_phase sleep "$MOTHER_POLL_INTERVAL"
         local slept=0
         while [ "$slept" -lt "$MOTHER_POLL_INTERVAL" ] && [ "$SHUTDOWN" -eq 0 ]; do
             sleep 1
             slept=$((slept + 1))
         done
     done
+    _loop_phase shutdown
+    _LOOP_ACTIVE=0
 }
 
 _drain() {
     _stop_broker
+    _stop_stall_watchdog
     # The coordinator stops with the runner; the local worker deliberately does not: its jobs keep running
     # through a restart and the next runner re-registers it (MC-16). Leased jobs are not drained for.
     _stop_coord
@@ -3246,6 +3630,7 @@ main() {
     _recover_orphans
     type mother_publish_rates >/dev/null 2>&1 && mother_publish_rates
     _start_broker
+    _start_stall_watchdog
     _loop
     _drain
     _remove_pidfile
@@ -3257,6 +3642,23 @@ main() {
 # the daemon loop. Used by pipeline_driver.bats.
 # Usage: mother-runner --driver-tick
 case "${1:-}" in
+    --stall-watchdog)
+        # The stall watchdog process (started by _start_stall_watchdog, never by hand).
+        # Usage: mother-runner --stall-watchdog <runner_pid>
+        _stall_watchdog_main "${2:-}"
+        ;;
+    --stall-status-lines)
+        # Used by the stall watchdog (_stall_refresh_status_lines): one status-lines.json write without the
+        # limiter block (the limiter is ticked by the stalled loop, so its block would be stale anyway).
+        _write_status_lines noblock
+        exit $?
+        ;;
+    --stall-check)
+        # Test entry point: one watchdog pass against the current loop files, then exit.
+        # Usage: mother-runner --stall-check <runner_pid>
+        _stall_check "${2:-0}"
+        exit 0
+        ;;
     --publish-config-tick)
         # Test entry point: publish effective-config.json and exit without
         # starting the daemon loop. Used by config.bats / launchd_plist.bats.

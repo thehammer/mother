@@ -19,19 +19,25 @@
 #       {phase: running|held|waiting|done, reason, text, since, supervisor_pid, gate, outlived_s}
 #       reason is the closed enum: gates_running gate_fix review_wave worker limiter cost_cap
 #       quota_gate gate_hold review_hold operator_hold adherence_blocked question supervisor_wait
-#       dependency_wait backoff drained ratelimit_paused low_disk next done
+#       dependency_wait backoff drained ratelimit_paused low_disk runner_stalled next done
+#       (runner_stalled: a ready/queued job while the runner's loop is not ticking, lib/runner_loop.sh)
 #       gate = {name, index, total, attempt, max_attempts, started_at} or null.
 #       outlived_s = seconds a live supervisor has outlived a non-running job's state (number|null).
 #   mother_job_status_line <job_file>   prints .text
 
 : "${MOTHER_SUPERVISOR_OUTLIVE_WARN_S:=600}"
 
+# The "runner loop is not ticking" label needs lib/runner_loop.sh; load it here so every caller gets it.
+# shellcheck source=/dev/null
+type mother_runner_loop_not_ticking >/dev/null 2>&1 \
+    || { [ -r "${BASH_SOURCE[0]%/*}/runner_loop.sh" ] && source "${BASH_SOURCE[0]%/*}/runner_loop.sh"; }
+
 # The derivation, as a jq program. Inputs (--argjson): now (epoch), sv (supervisor pid, 0 = worker
 # lease with no pid, null = none), cur (gates current.json or null), drain (drain.json or null),
 # ysince (ISO of the first quota_release_waiting_on_supervisor event after the resume, or ""),
 # block (limiter block or null), warn (outlive threshold, seconds), rsince (ISO of the last transition to
 # ready: the later of resumed_at and the last continuation_queued event; "" when unknown, in which case
-# no `since` and no outlived_s are claimed).
+# no `since` and no outlived_s are claimed), loopstall (true while the runner loop is not ticking).
 _MOTHER_STATUS_LINE_JQ='
 def iso2e: if type == "string" and length > 0 then (sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch null) else null end;
 def hhmm: iso2e | if . == null then null else strftime("%H:%M UTC") end;
@@ -132,9 +138,16 @@ def join_nn(a): a | map(select(. != null and . != "")) | join(", ");
         (if $ysince != "" then $ysince elif $rsince != "" then $rsince else null end) as $since
         | res("held"; "supervisor_wait"; "waiting on " + (if $sv > 0 then "supervisor pid \($sv)" else "the previous run" end) + " to exit"; $since)
       end
+    elif $loopstall then
+      res("waiting"; "runner_stalled"; "the runner loop is not ticking (see mother status)"; null)
     elif $st == "queued" then
-      res("held"; "dependency_wait";
-          "dependency \($j.dep_wait.dep_id // "?"): \($j.dep_wait.reason // "waiting on dependencies")"; ($j.dep_wait.checked_at // $j.dep_wait.since // null))
+      (($j.depends_on // []) | if type == "array" then map(select(. != null and . != "")) else [] end) as $deps
+      | if ($deps | length) == 0 and (($j.dep_wait.dep_id // "") | tostring) == "" then
+          res("waiting"; "next"; "queued; the runner promotes it on its next tick"; null)
+        else
+          res("held"; "dependency_wait";
+              "dependency \($j.dep_wait.dep_id // ($deps[0] | tostring)): \($j.dep_wait.reason // "waiting on dependencies")"; ($j.dep_wait.checked_at // $j.dep_wait.since // null))
+        end
     elif (($j.not_before // null) | type) == "number" and $j.not_before > $now then
       res("held"; "backoff"; "rate-limit backoff, starts in \(dur($j.not_before - $now))"; null)
     elif ($drain | type) == "object" then
@@ -260,7 +273,15 @@ mother_job_status_json() {
         fi
     fi
 
-    jq -c --argjson now "$now" --argjson sv "$sv" --argjson cur "$cur" --argjson drain "$drain" \
+    # A ready/queued job waits on the runner loop: when that loop is not ticking, say so instead of naming a
+    # wait that nothing is evaluating (the 2026-12-16 incident: "dependency ?" on jobs with no dependencies).
+    local loopstall=false
+    if [ "$sv" = "null" ] && { [ "$state" = "ready" ] || [ "$state" = "queued" ]; } \
+        && type mother_runner_loop_not_ticking >/dev/null 2>&1 && mother_runner_loop_not_ticking "$now"; then
+        loopstall=true
+    fi
+
+    jq -c --argjson now "$now" --argjson sv "$sv" --argjson cur "$cur" --argjson drain "$drain" --argjson loopstall "$loopstall" \
         --arg ysince "$ysince" --arg rsince "$rsince" --argjson block "$block" --argjson warn "${MOTHER_SUPERVISOR_OUTLIVE_WARN_S:-600}" \
         "$_MOTHER_STATUS_LINE_JQ" "$job_file" 2>/dev/null \
         || printf '%s\n' "$_MOTHER_STATUS_FALLBACK"
