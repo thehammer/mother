@@ -79,9 +79,10 @@ _gates_heavy_class() {
 
 # _gates_heavy_wait <timeout_s> — how long a gate may wait for a slot: MOTHER_HEAVY_GATE_MAX_WAIT_S, else
 # half the check's timeout (the command keeps at least half its budget); capped at MOTHER_HEAVY_MAX_WAIT_S
-# and kept below the check's own timeout, so the helper gives up before the check's watchdog fires.
+# and at the check's timeout minus max(10 s, 10%), so the helper gives up (and reports heavy_slot_timeout)
+# well before the check's watchdog would kill it and the check would read `failed`.
 _gates_heavy_wait() {
-    local t="$1" w max
+    local t="$1" w max reserve
     case "${MOTHER_HEAVY_GATE_MAX_WAIT_S:-}" in
         ''|*[!0-9]*) w=$((t / 2)) ;;
         *)           w=$((10#$MOTHER_HEAVY_GATE_MAX_WAIT_S)) ;;
@@ -91,8 +92,10 @@ _gates_heavy_wait() {
         *)           max=$((10#$MOTHER_HEAVY_MAX_WAIT_S)) ;;
     esac
     [ "$w" -le "$max" ] || w=$max
-    if [ "$w" -ge "$t" ]; then
-        w=$((t - 1))
+    reserve=$((t / 10))
+    [ "$reserve" -ge 10 ] || reserve=10
+    if [ "$w" -gt $((t - reserve)) ]; then
+        w=$((t - reserve))
         [ "$w" -ge 0 ] || w=0
     fi
     echo "$w"

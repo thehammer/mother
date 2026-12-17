@@ -21,7 +21,8 @@
 #   <pool>/slot-<i>/owner      a held slot, i = 1..limit (acquire = `mkdir` of the lowest free index, so
 #                              two acquirers can never both get the N-th slot). owner = one TAB-separated
 #                              line: pid lstart epoch class job_id label (pid = the helper's own pid,
-#                              lstart = `ps -o lstart=` normalised, job_id = MOTHER_JOB_ID or -)
+#                              lstart = mother_proc_start: `ps -o lstart=` with TZ/locale pinned on
+#                              macOS, `proc:<starttime>` from /proc on Linux; job_id = MOTHER_JOB_ID or -)
 #   <pool>/waiters/<epoch10>-<pid>   a waiter's ticket (same fields); live tickets are served in name order
 #   <pool>/.reclaim/owner      short per-pool mutex held while a stale slot is re-checked and removed
 #   log, log.1                 one line per acquired/released/timeout/reclaimed/unslotted (256 KB, 1 generation)
@@ -30,7 +31,9 @@
 # A slot is stale when its owner pid is dead or alive with another lstart (pid reuse). A slot dir with no
 # readable owner is being created; a waiter reclaims it only after seeing it ownerless for the grace period.
 # Reclaim takes the mutex, re-reads the owner and re-checks staleness before `rm -f owner; rmdir`.
-# Anything uncertain (ps failed, unreadable lstart) counts as live.
+# Anything uncertain (ps failed, unreadable lstart) counts as live. A slot above a lowered limit keeps
+# counting against the pool until its holder finishes. A stale slot that cannot be removed (a stray file,
+# another user's dir) makes the helper fail open rather than wait on it.
 #
 # Pure reads (no writes, no reclaim): mother_heavy_slots_json, mother_heavy_slots_text, mother_heavy_pool,
 # mother_heavy_limit, _heavy_is_stale.
@@ -184,12 +187,16 @@ _heavy_rmslot() {
     rmdir "$1" 2>/dev/null
 }
 
-# _heavy_mutex_take <pool-dir> — take <pool-dir>/.reclaim (about 2 s of tries). A mutex whose owner is
-# dead/reused, or that has been ownerless for the grace period, is removed and retried. 1 on failure.
+# _heavy_mutex_take <pool-dir> — take <pool-dir>/.reclaim. Tries for about 2 s; a mutex whose owner is
+# dead/reused is removed and retried, and one with no owner is removed once it has been ownerless for the
+# grace period (the attempt is extended to cover that, so an ownerless mutex left by a SIGKILLed taker
+# cannot block the pool for good). 1 on failure.
 _heavy_mutex_take() {
-    local m="$1/.reclaim" i=0 line rc seen="" grace now
+    local m="$1/.reclaim" line rc seen="" grace now start deadline
     grace=$(_heavy_int "${MOTHER_HEAVY_OWNERLESS_GRACE_S:-}" 5)
-    while [ "$i" -lt 40 ]; do
+    start=$(date +%s)
+    deadline=$((start + 2))
+    while :; do
         if mkdir "$m" 2>/dev/null; then
             if _heavy_owner_line reclaim - >"$m/owner" 2>/dev/null; then
                 return 0
@@ -202,22 +209,24 @@ _heavy_mutex_take() {
         rc=0; _heavy_is_stale "$line" || rc=$?
         now=$(date +%s)
         if [ "$rc" -eq 0 ]; then
-            _heavy_rmslot "$m"
+            _heavy_rmslot "$m" || return 1
+            seen=""
             continue
         elif [ "$rc" -eq 2 ]; then
-            [ -n "$seen" ] || seen=$now
-            if [ $((now - seen)) -ge "$grace" ]; then
-                _heavy_rmslot "$m"
+            if [ -z "$seen" ]; then
+                seen=$now
+                deadline=$((now + grace + 1))
+            elif [ $((now - seen)) -ge "$grace" ]; then
+                _heavy_rmslot "$m" || return 1
                 seen=""
                 continue
             fi
         else
             seen=""
         fi
+        [ "$now" -lt "$deadline" ] || return 1
         sleep 0.05
-        i=$((i + 1))
     done
-    return 1
 }
 
 _heavy_mutex_drop() {
@@ -228,7 +237,8 @@ _heavy_mutex_drop() {
 
 # _heavy_reclaim <pool> <slot-dir> <why> — remove a stale slot under the pool mutex. <why> is dead,
 # pid-reuse (the owner must still be stale on re-read) or ownerless (it must still have no owner).
-# Logs one `reclaimed` line. 0 when removed.
+# Logs one `reclaimed` line. 0 removed; 1 not removed (no longer stale, or the mutex is busy); 2 the dir
+# could not be removed (a stray file, another user's dir): the tree is unusable, and HS_REASON says why.
 _heavy_reclaim() {
     local pool="$1" slot="$2" why="$3" pdir line rc=0 ok=1
     pdir="${slot%/*}"
@@ -245,6 +255,11 @@ _heavy_reclaim() {
     fi
     _heavy_mutex_drop "$pdir"
     [ "$ok" -eq 0 ] || return 1
+    if [ -d "$slot" ]; then
+        # shellcheck disable=SC2034  # read by the helper
+        HS_REASON="cannot remove stale $slot"
+        return 2
+    fi
     _heavy_parse "$line" || { HO_PID=- HO_CLASS=- HO_JOB=- HO_LABEL=-; }
     _heavy_log reclaimed "$pool" "${HO_CLASS:--}" "${HO_PID:--}" "${HO_JOB:--}" "${HO_LABEL:--}" \
         "slot=${slot##*/}" "why=$why"
@@ -266,40 +281,58 @@ _heavy_ownerless_due() {
 }
 _heavy_ownerless_clear() { eval "_HS_SEEN_${1}_$2="; }
 
-# _heavy_scan <pool> <limit> — reclaim stale slots 1..limit, then set HS_LIVE (occupied slots in
-# 1..limit, ownerless-in-grace included) and HS_HOLDERS (one "epoch<TAB>who" line per owned slot, any
-# index, so holders above a lowered limit are still named).
+# _heavy_scan_one <pool> <slot-dir> <i> — reclaim the slot if stale; 0 when it is (still) occupied.
+# Sets HS_UNUSABLE when a stale slot could not be removed.
+_heavy_scan_one() {
+    local pool="$1" slot="$2" i="$3" line rc rrc
+    line=$(_heavy_read "$slot/owner")
+    rc=0; _heavy_is_stale "$line" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        _heavy_ownerless_clear "$pool" "$i"
+        rrc=0; _heavy_reclaim "$pool" "$slot" "$HS_WHY" || rrc=$?
+    elif [ "$rc" -eq 2 ]; then
+        rrc=1
+        _heavy_ownerless_due "$pool" "$i" && { rrc=0; _heavy_reclaim "$pool" "$slot" ownerless || rrc=$?; }
+        [ "$rrc" -eq 0 ] && _heavy_ownerless_clear "$pool" "$i"
+    else
+        _heavy_ownerless_clear "$pool" "$i"
+        return 0
+    fi
+    [ "$rrc" -eq 2 ] && HS_UNUSABLE="$HS_REASON"
+    [ "$rrc" -ne 0 ]
+}
+
+# _heavy_scan <pool> <limit> — reclaim stale slots, then set HS_LIVE (occupied slots of any index,
+# ownerless-in-grace included: holders above a lowered limit keep counting until they finish, so the
+# new limit holds) and HS_HOLDERS (one "epoch<TAB>who" line per slot, for the wait messages).
+# HS_UNUSABLE is set (non-empty) when a stale slot cannot be removed.
 _heavy_scan() {
-    local pool="$1" limit="$2" pdir slot i line rc
+    local pool="$1" limit="$2" pdir slot i who
     _heavy_root
     pdir="$_HEAVY_ROOT_DIR/$pool"
-    HS_LIVE=0 HS_HOLDERS=""
+    # shellcheck disable=SC2034  # HS_UNUSABLE is read by the helper
+    HS_LIVE=0 HS_HOLDERS="" HS_UNUSABLE=""
     i=1
     while [ "$i" -le "$limit" ]; do
         slot="$pdir/slot-$i"
         if [ -d "$slot" ]; then
-            line=$(_heavy_read "$slot/owner")
-            rc=0; _heavy_is_stale "$line" || rc=$?
-            if [ "$rc" -eq 0 ]; then
-                _heavy_ownerless_clear "$pool" "$i"
-                _heavy_reclaim "$pool" "$slot" "$HS_WHY" || HS_LIVE=$((HS_LIVE + 1))
-            elif [ "$rc" -eq 2 ]; then
-                if _heavy_ownerless_due "$pool" "$i" && _heavy_reclaim "$pool" "$slot" ownerless; then
-                    _heavy_ownerless_clear "$pool" "$i"
-                else
-                    HS_LIVE=$((HS_LIVE + 1))
-                fi
-            else
-                _heavy_ownerless_clear "$pool" "$i"
-                HS_LIVE=$((HS_LIVE + 1))
-            fi
+            _heavy_scan_one "$pool" "$slot" "$i" && HS_LIVE=$((HS_LIVE + 1))
         else
             _heavy_ownerless_clear "$pool" "$i"
         fi
         i=$((i + 1))
     done
-    local who
     for slot in "$pdir"/slot-*; do
+        [ -d "$slot" ] || continue
+        i="${slot##*slot-}"
+        case "$i" in ''|*[!0-9]*) continue ;; esac
+        if [ "$i" -gt "$limit" ]; then
+            # Above the limit: only a dead/reused owner is reclaimed; anything else keeps counting.
+            if _heavy_is_stale "$(_heavy_read "$slot/owner")"; then
+                _heavy_reclaim "$pool" "$slot" "$HS_WHY" && continue
+            fi
+            [ -d "$slot" ] && HS_LIVE=$((HS_LIVE + 1))
+        fi
         [ -d "$slot" ] || continue
         if _heavy_parse "$(_heavy_read "$slot/owner")"; then
             # The job id when the holder has one, else its label.
@@ -389,7 +422,7 @@ _heavy_tickets() {
 # _heavy_stale_slots_prune / mother_heavy_prune — remove ONLY stale slots and tickets in every pool;
 # prints one line per removal. A live holder, and a slot that is still being created, are left alone.
 mother_heavy_prune() {
-    local root pool slot t line n=0 name pid
+    local root pool slot t line n=0 name pid why opid rrc
     _heavy_root
     root="$_HEAVY_ROOT_DIR"
     for pool in $_HEAVY_POOLS; do
@@ -397,10 +430,23 @@ mother_heavy_prune() {
         for slot in "$root/$pool"/slot-*; do
             [ -d "$slot" ] || continue
             line=$(_heavy_read "$slot/owner")
-            if _heavy_is_stale "$line" && _heavy_reclaim "$pool" "$slot" "$HS_WHY"; then
-                echo "removed stale slot $pool/${slot##*/} (pid ${HO_PID:-?}, $HS_WHY)"
-                n=$((n + 1))
+            rrc=0; _heavy_is_stale "$line" || rrc=$?
+            if [ "$rrc" -eq 2 ]; then
+                # No owner: being created (a waiter reclaims it after the grace period), unless it holds
+                # other files, which no reclaim can remove; say so rather than "nothing stale".
+                local extra=""
+                extra=$(cd "$slot" 2>/dev/null && for f in * .[!.]*; do [ -e "$f" ] && [ "$f" != owner ] && printf '%s ' "$f"; done)
+                [ -n "$extra" ] && echo "could not remove stale slot $pool/${slot##*/} (no owner): it holds other files: ${extra% }; remove them by hand"
+                continue
             fi
+            [ "$rrc" -eq 0 ] || continue
+            why="$HS_WHY" opid="$HO_PID"
+            rrc=0; _heavy_reclaim "$pool" "$slot" "$why" || rrc=$?
+            case "$rrc" in
+                0) echo "removed stale slot $pool/${slot##*/} (pid $opid, $why)"; n=$((n + 1)) ;;
+                2) echo "could not remove stale slot $pool/${slot##*/} (pid $opid, $why): $HS_REASON" ;;
+                *) echo "left slot $pool/${slot##*/} (pid $opid): no longer stale, or the reclaim lock is busy; try again" ;;
+            esac
         done
         for t in "$root/$pool"/waiters/*; do
             [ -f "$t" ] || continue

@@ -215,3 +215,13 @@ sys.exit(0 if iv[0][1] <= iv[1][0] else 1)' "$TS"
     grep -Fq 'label=gate ios' "$LOG"
     ! grep -Fq 'label=gate ci' "$LOG"
 }
+
+@test "the gate slot wait stays well below the check's timeout" {
+    run env -u MOTHER_HEAVY_GATE_MAX_WAIT_S bash -c 'set -u; source "$1/gates.sh"
+        MOTHER_HEAVY_GATE_MAX_WAIT_S=100 _gates_heavy_wait 30
+        _gates_heavy_wait 900
+        MOTHER_HEAVY_GATE_MAX_WAIT_S=5000 _gates_heavy_wait 3000
+        _gates_heavy_wait 8' _ "$_LIB_DIR"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'20\n450\n2700\n0' ]
+}

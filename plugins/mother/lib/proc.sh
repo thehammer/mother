@@ -70,12 +70,32 @@ mother_watchdog_run() {
     return 0
 }
 
-# mother_proc_start <pid> — the process start time as `ps -o lstart=` prints it,
-# whitespace-normalised (runs of spaces squeezed, no leading/trailing space).
-# Same output as mother-runner's _proc_start. Empty when the pid is gone.
+# mother_proc_start <pid> — a token for the process's start time, used to tell a live process from a
+# later one that reused its pid. Empty when the pid is gone. Its output is only ever compared with its
+# own (never with mother-runner's _proc_start), so it is chosen to be exact and caller-independent:
+#   Linux: `proc:<starttime>` from /proc/<pid>/stat (clock ticks since boot; read with builtins, no
+#          fork). `ps -o lstart=` is NOT used there: procps derives it from now - uptime, so two calls
+#          for the same live process can differ by a second.
+#   macOS: `ps -o lstart=` with TZ and the locale pinned (lstart is local time in the caller's
+#          TZ/LC_TIME, and a `TZ=UTC` in a Makefile must not make a live holder look reused),
+#          whitespace-normalised.
 mother_proc_start() {
     local s IFS=' '
-    s=$(ps -o lstart= -p "$1" 2>/dev/null) || return 0
+    if [ -r "/proc/$1/stat" ]; then
+        s=""
+        IFS= read -r s <"/proc/$1/stat" 2>/dev/null
+        IFS=' '
+        if [ -n "$s" ]; then
+            # Fields after the `(comm)` field (which may hold spaces): state is the 1st, starttime the 20th.
+            # shellcheck disable=SC2086
+            set -- ${s##*) }
+            if [ $# -ge 20 ]; then
+                printf 'proc:%s' "${20}"
+                return 0
+            fi
+        fi
+    fi
+    s=$(TZ=UTC0 LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null) || return 0
     # One exec instead of ps|tr|sed: word splitting squeezes the space runs ps pads with (lstart holds
     # letters, digits, colons and spaces only, so nothing can glob).
     # shellcheck disable=SC2086

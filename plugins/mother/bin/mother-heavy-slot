@@ -27,12 +27,18 @@ _HS_LIB="$(cd "$_hs_dir/../lib" && pwd -P)"
 set -u
 export LC_ALL=C
 
-# shellcheck source=/dev/null
-source "$_HS_LIB/config.sh"
-# shellcheck source=/dev/null
-source "$_HS_LIB/proc.sh"
-# shellcheck source=/dev/null
-source "$_HS_LIB/heavy_slot.sh"
+# A broken install must not block (or fail) the command: run whatever follows `--`, unslotted.
+_hs_no_lib() {
+    while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+    [ $# -gt 1 ] || exit 64
+    shift
+    echo "heavy slot: unavailable (cannot load $_HS_LIB); running unslotted" >&2
+    exec "$@"
+}
+for _hs_f in config.sh proc.sh heavy_slot.sh; do
+    # shellcheck source=/dev/null
+    source "$_HS_LIB/$_hs_f" 2>/dev/null || _hs_no_lib "$@"
+done
 
 _usage() {
     echo "usage: mother-heavy-slot <xcode|swift|rust|heavy> [--timeout SECS] [--note TEXT] -- <command...>" >&2
@@ -58,8 +64,16 @@ mother_config_load
 limit=$(mother_heavy_limit "$pool")
 timeout=$(_heavy_int "$timeout" "$(_heavy_int "${MOTHER_HEAVY_MAX_WAIT_S:-}" 2700)")
 poll="${MOTHER_HEAVY_POLL_S:-2}"
-case "$poll" in ''|.|*[!0-9.]*|*.*.*) poll=2 ;; esac
+case "$poll" in
+    ''|.|*[!0-9.]*|*.*.*) poll=2 ;;  # not a number
+    *[1-9]*) ;;
+    *) poll=2 ;;                     # 0 or 0.0 would busy-loop
+esac
 poll_int="${poll%%.*}"; poll_int="${poll_int:-0}"
+# Our own status file, read once: never inherited by the command, so a nested `mother heavy` for another
+# pool cannot write `timeout` into an enclosing gate's file.
+status_file="${MOTHER_HEAVY_STATUS_FILE:-}"
+unset MOTHER_HEAVY_STATUS_FILE
 
 # Unlimited pool, or this pool is already held by an enclosing mother-heavy-slot: run directly. (A nested
 # same-pool request would otherwise wait on itself until it timed out.)
@@ -98,17 +112,58 @@ _release() {
         SLOT=""
     fi
 }
+# _tree <pid> — the pid and its descendants (pgrep -P), children first.
+# shellcheck disable=SC2329  # used by _on_signal
+_tree() {
+    local k
+    for k in $(pgrep -P "$1" 2>/dev/null); do _tree "$k"; done
+    echo "$1"
+}
+# _alive_of <pids...> — the ones still running.
+# shellcheck disable=SC2329  # used by _on_signal
+_alive_of() {
+    local p
+    for p in "$@"; do kill -0 "$p" 2>/dev/null && echo "$p"; done
+}
 # shellcheck disable=SC2329  # invoked by the traps below
 _on_signal() {
-    local sig="$1" signo="$2" i=0
+    local sig="$1" signo="$2" i=0 pids live
     trap - INT TERM HUP
     if [ -n "$CHILD" ]; then
-        kill -s "$sig" "$CHILD" 2>/dev/null
+        # The whole tree, not just the child: a gate runs `bash -c "<run>"`, and the build is its
+        # descendant. The slot is released only once none of them is left running.
+        pids=$(_tree "$CHILD")
+        # shellcheck disable=SC2086  # pid lists
+        kill -s "$sig" $pids 2>/dev/null
+        # Give the command up to 10 s to stop, tracking any process it starts meanwhile.
         while kill -0 "$CHILD" 2>/dev/null && [ "$i" -lt 100 ]; do
+            pids="$pids $(_tree "$CHILD")"
             sleep 0.1
             i=$((i + 1))
         done
-        kill -0 "$CHILD" 2>/dev/null && kill -9 "$CHILD" 2>/dev/null
+        if kill -0 "$CHILD" 2>/dev/null; then
+            pids="$pids $(_tree "$CHILD")"
+            # shellcheck disable=SC2086
+            live=$(_alive_of $pids)
+            # shellcheck disable=SC2086
+            [ -z "$live" ] || kill -9 $live 2>/dev/null
+        else
+            # The command is gone; descendants it left behind (background jobs of a script ignore INT)
+            # must not keep building after the slot is released: TERM, then KILL after 2 s.
+            # shellcheck disable=SC2086
+            live=$(_alive_of $pids)
+            i=0
+            # shellcheck disable=SC2086
+            [ -z "$live" ] || kill -TERM $live 2>/dev/null
+            while [ -n "$live" ] && [ "$i" -lt 20 ]; do
+                sleep 0.1
+                i=$((i + 1))
+                # shellcheck disable=SC2086
+                live=$(_alive_of $live)
+            done
+            # shellcheck disable=SC2086
+            [ -z "$live" ] || kill -9 $live 2>/dev/null
+        fi
         wait "$CHILD" 2>/dev/null
     fi
     _release
@@ -119,6 +174,9 @@ trap '_on_signal INT 2' INT
 trap '_on_signal TERM 15' TERM
 trap '_on_signal HUP 1' HUP
 
+# Create only the slot tree, never the runner dir above it (no Mother state dir = nothing to share).
+_runner_dir="${_HEAVY_ROOT_DIR%/*}"
+[ -d "$_runner_dir" ] || _fail_open "no Mother state dir at $_runner_dir" "$@"
 [ -d "$pdir" ] || mkdir -p "$pdir" 2>/dev/null || [ -d "$pdir" ] || _fail_open "cannot create $pdir" "$@"
 
 # One `date` per run: later wall-clock times are derived from bash's $SECONDS.
@@ -131,6 +189,7 @@ owner_pre="${owner%%EPOCH*}" owner_post="${owner#*EPOCH}"
 said_wait=0
 while :; do
     _heavy_scan "$pool" "$limit"
+    [ -n "$HS_UNUSABLE" ] && _fail_open "$HS_UNUSABLE" "$@"
     free=$((limit - HS_LIVE))
     tickets=""; [ -d "$pdir/waiters" ] && tickets=$(_heavy_tickets "$pool")
     # Our 0-based place in the queue (no ticket yet: behind every live ticket).
@@ -151,7 +210,7 @@ while :; do
         held=$(_heavy_holders_text "$now")
         echo "heavy slot $pool: gave up after ${waited}s waiting (held by ${held%% for *}); command not run" >&2
         _heavy_log timeout "$pool" "$class" "$$" "$job" "$label" "waited=$waited"
-        [ -n "${MOTHER_HEAVY_STATUS_FILE:-}" ] && printf 'timeout\n' >"$MOTHER_HEAVY_STATUS_FILE" 2>/dev/null
+        [ -n "$status_file" ] && printf 'timeout\n' >"$status_file" 2>/dev/null
         exit 75
     fi
     if [ -z "$TICKET" ]; then

@@ -58,8 +58,9 @@ exit status and stdin pass through.
   run. Set `MOTHER_HEAVY_STATUS_FILE=<path>` to get `timeout` written there, so you can tell the helper's
   75 from a command that itself exits 75. `--timeout 0` tries once and never waits.
 - **Exit 64**: usage error (unknown class, missing `--`).
-- INT, TERM and HUP are forwarded to the command. After at most 10 s the command is killed, the slot is
-  released and the helper exits `128 + signo`.
+- INT, TERM and HUP are forwarded to the command **and all its descendants** (a gate runs
+  `bash -c "<run>"`, so the build is a grandchild). Whatever is still running after 10 s gets `kill -9`;
+  only then is the slot released, and the helper exits `128 + signo`.
 - **Re-entrancy**: the helper exports `MOTHER_HEAVY_HELD` (a comma list of pools). A nested request for a
   pool already held runs straight away, so a repo script that wraps itself in `mother heavy` cannot
   deadlock a limit-1 pool. **Don't nest different classes** (`mother heavy rust -- mother heavy xcode --
@@ -111,7 +112,9 @@ All three are pure reads of the slot tree: no reclaim, no pruning.
 - **Stale entries clear themselves.** A slot whose owner pid is dead, or alive with a different start
   time (pid reuse), is reclaimed by the next waiter. A slot dir with no owner file yet (an acquirer that
   died between `mkdir` and writing its owner) is reclaimed once a waiter has seen it ownerless for 5 s.
-  `mother heavy prune` removes stale slots and tickets on demand and prints what it removed.
+  `mother heavy prune` removes stale slots and tickets on demand and prints what it removed, or why it
+  could not (a slot dir holding other files, such as a `.DS_Store`, cannot be reclaimed: remove that file
+  by hand; until then the helper runs that pool's commands unslotted with a warning).
 - **A live holder is never stolen**, not by the helper, `prune`, `status` or `doctor`. If one has run too
   long, find its pid in `mother heavy status` and decide whether that build should stop. If so, stop
   **that one process** yourself, by exact pid (`kill <pid>`). The helper forwards the signal to its command
@@ -129,6 +132,9 @@ Everything lives under `$MOTHER_ROOT/runner/heavy-slots/` (`runner/` is not back
 ```
 <pool>/slot-<i>/owner        a held slot (i = 1..limit); one TAB-separated line:
                              pid  lstart  epoch  class  job_id  label
+                             (lstart: `ps -o lstart=` with TZ/locale pinned on macOS;
+                             `proc:<starttime>` from /proc/<pid>/stat on Linux, where procps
+                             lstart can jitter by a second between calls)
 <pool>/waiters/<epoch>-<pid> a waiter's ticket (same fields)
 <pool>/.reclaim/             short per-pool mutex held while a stale slot is removed
 log, log.1                   acquired / released / timeout / reclaimed / unslotted lines (256 KB, one rotation)
@@ -137,7 +143,20 @@ log, log.1                   acquired / released / timeout / reclaimed / unslott
 Log line format: `<ISO-UTC> <event> pool=<p> class=<c> pid=<pid> job=<id|-> label=<label> [waited=<n>]
 [held=<n>] [why=<w>]`. `why` on `reclaimed` is `dead`, `pid-reuse` or `ownerless`.
 
-## Accepted race
+## Limits of the design
+
+- **Worker mode.** In cluster worker mode (`MOTHER_DISPATCH_MODE=worker`) a job's gates run with
+  `MOTHER_ROOT` set to the worker's mirror, so their slots live in the mirror's `runner/heavy-slots/`,
+  separate from the live root that interactive sessions use. Slots are machine-wide only under legacy
+  dispatch (the default). Sharing one tree across roots is a follow-up.
+- **Config changes.** Gate helpers inherit the `MOTHER_HEAVY_*` values the runner loaded from `config.env`
+  when it started (the environment wins), while sessions read the file each time. After editing a limit,
+  restart the daemon so both agree.
+- **A stopped waiter.** A waiter suspended with Ctrl-Z keeps its place at the head of the queue (its pid is
+  alive) and blocks those behind it until it is resumed or killed.
+- **FIFO resolution** is one second (ticket names are `<epoch>-<pid>`).
+
+## Accepted races
 
 Removal of a stale slot happens under the per-pool `.reclaim` mutex, with the owner re-read and
 re-checked inside it, so two waiters cannot both reclaim the same slot. The mutex is itself reclaimed when
@@ -147,3 +166,8 @@ the critical section together. That needs a reclaimer to have died inside a mill
 section and two waiters polling at the same instant. Even then, each still re-checks that the slot is stale
 before removing it, so a live holder is lost only if a new acquirer takes the slot in the microseconds
 between one reclaimer's removal and the other's.
+
+An acquirer writes its owner line just after its `mkdir`, without the mutex. A waiter removes a slot that
+has had no owner for 5 s; if the acquirer was stalled (SIGSTOP, host sleep) for those 5 s and writes its
+owner between the waiter's re-check and its `rm`, the acquirer runs believing it holds a slot that is
+gone. This needs a multi-second stall inside a window of a few instructions.

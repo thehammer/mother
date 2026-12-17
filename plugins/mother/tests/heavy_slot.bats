@@ -588,3 +588,83 @@ _hold_and_wait_for_status() {
     [ "$(cat "$SLOTS/xcode/slot-1/owner")" = "$live_owner" ]
     _alive "$HOLDER"
 }
+
+# ---------------------------------------------------------------------------
+# review regressions (the turnstile must stay safe across processes that differ)
+
+@test "a live holder started under another TZ is never mistaken for pid reuse" {
+    # lstart is local time; a holder and a waiter with different TZ must still agree it is the same process.
+    export MOTHER_HEAVY_XCODE_LIMIT=1
+    _bg holder env TZ=UTC mother-heavy-slot xcode -- hold 30; HOLDER=$BGPID
+    _until 5 _has_owner xcode 1
+    before=$(cat "$SLOTS/xcode/slot-1/owner")
+    run --separate-stderr env TZ=Asia/Tokyo mother-heavy-slot xcode --timeout 1 -- touch "$MOTHER_ROOT/ran"
+    [ "$status" -eq 75 ]
+    [ ! -e "$MOTHER_ROOT/ran" ]
+    [ "$(cat "$SLOTS/xcode/slot-1/owner")" = "$before" ]
+    ! grep -q ' reclaimed ' "$LOG"
+    run env TZ=Asia/Tokyo mother heavy prune
+    [ -d "$SLOTS/xcode/slot-1" ]
+    _alive "$HOLDER"
+}
+
+@test "an ownerless reclaim mutex left by a killed reclaimer does not block the pool" {
+    export MOTHER_HEAVY_XCODE_LIMIT=1 MOTHER_HEAVY_OWNERLESS_GRACE_S=1
+    mkdir -p "$SLOTS/xcode/.reclaim"
+    _write_owner "$SLOTS/xcode/slot-1" "$(_dead_pid)" "Mon Jan  1 00:00:00 2001" xcode - dead
+    run --separate-stderr mother-heavy-slot xcode --timeout 10 -- echo ran
+    [ "$status" -eq 0 ]
+    [ "$output" = "ran" ]
+    grep -Eq ' reclaimed pool=xcode .*why=dead' "$LOG"
+    [ ! -d "$SLOTS/xcode/.reclaim" ]
+}
+
+@test "a stale slot that cannot be removed makes the helper fail open instead of waiting" {
+    export MOTHER_HEAVY_XCODE_LIMIT=1
+    _write_owner "$SLOTS/xcode/slot-1" "$(_dead_pid)" "Mon Jan  1 00:00:00 2001" xcode - dead
+    : > "$SLOTS/xcode/slot-1/.DS_Store"
+    run --separate-stderr mother-heavy-slot xcode --timeout 30 -- bash -c 'echo ran; exit 6'
+    [ "$status" -eq 6 ]
+    [ "$output" = "ran" ]
+    [ "$(printf '%s\n' "$stderr" | grep -c 'running unslotted')" -eq 1 ]
+    run mother heavy prune
+    [[ "$output" == *"could not remove stale slot xcode/slot-1"* ]]
+}
+
+@test "TERM reaches the command's descendants too, so the build stops before the slot is released" {
+    export MOTHER_HEAVY_XCODE_LIMIT=1
+    _bg h mother-heavy-slot xcode -- bash -c "sleep 30 & echo \$! > '$MOTHER_ROOT/gc'; wait"; h=$BGPID
+    _until 5 test -s "$MOTHER_ROOT/gc"
+    gc=$(cat "$MOTHER_ROOT/gc"); echo "$gc" >> "$PIDS"
+    kill -TERM "$h"
+    _finish "$h" 15
+    [ "$RC" -eq 143 ]
+    [ ! -d "$SLOTS/xcode/slot-1" ]
+    ! _alive "$gc"
+}
+
+@test "MOTHER_HEAVY_STATUS_FILE is not passed on to the command" {
+    run env MOTHER_HEAVY_STATUS_FILE="$MOTHER_ROOT/sf" mother-heavy-slot heavy -- bash -c 'echo "${MOTHER_HEAVY_STATUS_FILE-unset}"'
+    [ "$status" -eq 0 ]
+    [ "$output" = "unset" ]
+}
+
+@test "a zero poll interval falls back to the default instead of spinning" {
+    # Same shim as the bounded-poll test: count the waiter's own `sleep` calls. MOTHER_HEAVY_POLL_S=0
+    # would make a busy loop; the 2 s default sleeps about twice in a 3 s wait.
+    export MOTHER_HEAVY_XCODE_LIMIT=1
+    real_sleep=$(command -v sleep)
+    cat > "$_MOCK_BIN/sleep" <<SH
+#!/usr/bin/env bash
+echo "\$PPID" >> "$MOTHER_ROOT/sleep-calls"
+exec "$real_sleep" "\$@"
+SH
+    chmod +x "$_MOCK_BIN/sleep"
+    _hold_slot xcode
+    _until 5 _has_owner xcode 1
+    _bg waiter env MOTHER_HEAVY_POLL_S=0 mother-heavy-slot xcode --timeout 3 -- true; w=$BGPID
+    _finish "$w" 10
+    [ "$RC" -eq 75 ]
+    calls=$(grep -c "^${w}\$" "$MOTHER_ROOT/sleep-calls" || true)
+    [ "$calls" -le 4 ]
+}
