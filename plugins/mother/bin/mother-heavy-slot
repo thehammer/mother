@@ -240,6 +240,13 @@ _heavy_log acquired "$pool" "$class" "$$" "$job" "$label" "waited=$waited"
 [ "$said_wait" -eq 1 ] && echo "got heavy slot $pool after ${waited}s" >&2
 
 export MOTHER_HEAVY_HELD="${MOTHER_HEAVY_HELD:+$MOTHER_HEAVY_HELD,}$pool"
+# A signal that lands while the child is being started (before CHILD is set) would release the slot and
+# leave the child running. Across the spawn the traps only record the signal; it is handled once CHILD is
+# known. (Not `trap ''`: an ignored signal stays ignored in the command.)
+PENDING=""
+trap 'PENDING="INT 2"' INT
+trap 'PENDING="TERM 15"' TERM
+trap 'PENDING="HUP 1"' HUP
 # The command runs as a background child so the traps above fire while it runs. A non-interactive bash
 # points a background job's stdin at /dev/null (hence `<&0`) and makes it ignore INT/QUIT, which bash 3.2
 # cannot undo; perl restores the default dispositions before exec so a forwarded INT reaches the command.
@@ -250,6 +257,11 @@ else
     "$@" <&0 &
 fi
 CHILD=$!
+trap '_on_signal INT 2' INT
+trap '_on_signal TERM 15' TERM
+trap '_on_signal HUP 1' HUP
+# shellcheck disable=SC2086  # "<name> <number>"
+[ -z "$PENDING" ] || _on_signal $PENDING
 wait "$CHILD"
 rc=$?
 CHILD=""
