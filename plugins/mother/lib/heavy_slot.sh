@@ -240,7 +240,7 @@ _heavy_mutex_drop() {
 # Logs one `reclaimed` line. 0 removed; 1 not removed (no longer stale, or the mutex is busy); 2 the dir
 # could not be removed (a stray file, another user's dir): the tree is unusable, and HS_REASON says why.
 _heavy_reclaim() {
-    local pool="$1" slot="$2" why="$3" pdir line rc=0 ok=1
+    local pool="$1" slot="$2" why="$3" pdir line rc=0 ok=1 rmrc=0
     pdir="${slot%/*}"
     _heavy_mutex_take "$pdir" || return 1
     if [ -d "$slot" ]; then
@@ -251,11 +251,13 @@ _heavy_reclaim() {
         elif [ "$rc" -eq 0 ]; then
             why="$HS_WHY"; ok=0
         fi
-        [ "$ok" -eq 0 ] && _heavy_rmslot "$slot"
+        # The removal's own status, taken under the mutex. The dir existing afterwards proves nothing:
+        # acquirers do not take the mutex, so a newcomer may already have created the freed slot.
+        [ "$ok" -eq 0 ] && { _heavy_rmslot "$slot" || rmrc=$?; }
     fi
     _heavy_mutex_drop "$pdir"
     [ "$ok" -eq 0 ] || return 1
-    if [ -d "$slot" ]; then
+    if [ "$rmrc" -ne 0 ]; then
         # shellcheck disable=SC2034  # read by the helper
         HS_REASON="cannot remove stale $slot"
         return 2
@@ -361,13 +363,14 @@ _heavy_holders_text() {
 # its owner. Sets HS_SLOT (the slot dir). 0 acquired, 1 none free, 2 the tree is unusable (fail open).
 # shellcheck disable=SC2034  # HS_SLOT / HS_REASON are outputs read by the caller
 _heavy_try_acquire() {
-    local pool="$1" limit="$2" line="$3" pdir i=1 slot
+    local pool="$1" limit="$2" line="$3" pdir i=1 slot mrc
     _heavy_root
     pdir="$_HEAVY_ROOT_DIR/$pool"
     HS_SLOT=""
     while [ "$i" -le "$limit" ]; do
         slot="$pdir/slot-$i"
-        if mkdir "$slot" 2>/dev/null; then
+        mrc=0; _heavy_mkslot "$pdir" "$slot" || mrc=$?
+        if [ "$mrc" -eq 0 ]; then
             if printf '%s' "$line" >"$slot/owner" 2>/dev/null; then
                 HS_SLOT="$slot"
                 return 0
@@ -378,13 +381,25 @@ _heavy_try_acquire() {
             HS_REASON="cannot write $slot/owner"
             return 2
         fi
-        if [ ! -d "$slot" ]; then
+        if [ "$mrc" -eq 2 ]; then
             HS_REASON="cannot create $slot"
             return 2
         fi
         i=$((i + 1))
     done
     return 1
+}
+
+# _heavy_mkslot <pool-dir> <slot-dir> — 0 created, 1 held by someone else, 2 cannot be created. A failed
+# mkdir with the dir gone afterwards is usually a holder releasing in between, so it is tried once more;
+# only a pool dir that is not writable, or a second failure with the dir still absent, is a real fault.
+_heavy_mkslot() {
+    mkdir "$2" 2>/dev/null && return 0
+    [ -d "$2" ] && return 1
+    [ -w "$1" ] || return 2
+    mkdir "$2" 2>/dev/null && return 0
+    [ -d "$2" ] && return 1
+    return 2
 }
 
 # _heavy_release <slot-dir> — remove our own slot (only if its owner is still this process).

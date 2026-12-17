@@ -668,3 +668,126 @@ SH
     calls=$(grep -c "^${w}\$" "$MOTHER_ROOT/sleep-calls" || true)
     [ "$calls" -le 4 ]
 }
+
+# ---------------------------------------------------------------------------
+# millisecond races that must not make a waiter fail open (deterministic: a PATH shim pauses exactly
+# the racing command, bounded at 10 s, then lets it proceed so nothing can hang)
+
+@test "a reclaim that succeeds is not mistaken for an unremovable slot when a newcomer takes the freed slot at once" {
+    # Waiter A reclaims a dead holder's slot-1. The shim holds A inside the window after the slot dir is
+    # gone and before the reclaim mutex is dropped; newcomer B takes the freed slot-1 in that window.
+    # A's reclaim worked, so A must queue behind B, not conclude "cannot remove stale" and run unslotted.
+    export MOTHER_HEAVY_XCODE_LIMIT=1
+    _write_owner "$SLOTS/xcode/slot-1" "$(_dead_pid)" "Mon Jan  1 00:00:00 2001" xcode - "dead build"
+    real_rm=$(command -v rm)
+    cat > "$_MOCK_BIN/rm" <<SH
+#!/usr/bin/env bash
+for a in "\$@"; do
+    case "\$a" in
+        */.reclaim/owner)
+            if [ ! -e "$MOTHER_ROOT/rm.paused" ]; then
+                : > "$MOTHER_ROOT/rm.paused"
+                i=0
+                while [ ! -e "$SLOTS/xcode/slot-1/owner" ] && [ "\$i" -lt 200 ]; do sleep 0.05; i=\$((i + 1)); done
+            fi ;;
+    esac
+done
+exec "$real_rm" "\$@"
+SH
+    chmod +x "$_MOCK_BIN/rm"
+
+    _bg a mother-heavy-slot xcode --timeout 20 -- timed a 1; pa=$BGPID
+    _until 10 test -e "$MOTHER_ROOT/rm.paused"
+    _bg b mother-heavy-slot xcode --timeout 20 -- timed b 1; pb=$BGPID
+    _finish "$pa" 25; ra=$RC
+    _finish "$pb" 25; rb=$RC
+    "$real_rm" -f "$_MOCK_BIN/rm"; hash -r   # a deleted shim must not stay in bats' own PATH lookups
+    [ "$ra" -eq 0 ]
+    [ "$rb" -eq 0 ]
+    [ -f "$TS/a.end" ] && [ -f "$TS/b.end" ]
+    run grep -E 'unavailable|unslotted' "$IO/a.err" "$IO/b.err"
+    echo "$output"   # shown by bats when the assertion below fails
+    [ "$status" -ne 0 ]
+    run grep ' unslotted ' "$LOG"
+    [ "$status" -ne 0 ]
+    _no_overlap a b
+    grep -Eq ' reclaimed pool=xcode .*why=dead' "$LOG"
+    [ "$(grep -c ' acquired pool=xcode ' "$LOG")" -eq 2 ]
+}
+
+@test "a failed mkdir whose holder releases before the check retries instead of running unslotted" {
+    # Holder H has rust slot-1. Waiter W's mkdir of slot-1 fails (held); the shim then holds W until H has
+    # released slot-1, so W's follow-up "does the slot dir exist?" check sees it gone. W must retry and run
+    # slotted, not report "cannot create" and run unslotted next to the other holders.
+    export MOTHER_HEAVY_RUST_LIMIT=2
+    _bg h mother-heavy-slot rust -- hold 30 "$MOTHER_ROOT/hold.pid"; ph=$BGPID
+    _until 5 _has_owner rust 1
+    _until 5 test -s "$MOTHER_ROOT/hold.pid"
+    real_mkdir=$(command -v mkdir) real_rm=$(command -v rm)
+    cat > "$_MOCK_BIN/mkdir" <<SH
+#!/usr/bin/env bash
+"$real_mkdir" "\$@"
+rc=\$?
+if [ "\$rc" -ne 0 ]; then
+    for a in "\$@"; do
+        case "\$a" in
+            */rust/slot-1)
+                if [ ! -e "$MOTHER_ROOT/mkdir.once" ]; then
+                    : > "$MOTHER_ROOT/mkdir.once"
+                    : > "$MOTHER_ROOT/mkdir.paused"
+                    i=0
+                    while [ -d "\$a" ] && [ "\$i" -lt 200 ]; do sleep 0.05; i=\$((i + 1)); done
+                fi ;;
+        esac
+    done
+fi
+exit "\$rc"
+SH
+    chmod +x "$_MOCK_BIN/mkdir"
+
+    _bg w mother-heavy-slot rust --timeout 20 -- bash -c 'cat "$1"/slot-*/owner 2>/dev/null; true' _ "$SLOTS/rust"; pw=$BGPID
+    _until 10 test -e "$MOTHER_ROOT/mkdir.paused"
+    kill "$(cat "$MOTHER_ROOT/hold.pid")"    # exact pid: ends H's command, H then releases slot-1
+    _finish "$pw" 25; rw=$RC
+    "$real_rm" -f "$_MOCK_BIN/mkdir"; hash -r
+    [ "$rw" -eq 0 ]
+    run grep -E 'unavailable|unslotted' "$IO/w.err"
+    echo "$output"   # shown by bats when the assertion below fails
+    [ "$status" -ne 0 ]
+    run grep ' unslotted ' "$LOG"
+    [ "$status" -ne 0 ]
+    # W's command ran while holding a slot: one of the owner lines it printed is W's own.
+    [ -n "$(awk -F'\t' -v p="$pw" '$1 == p { print $1 }' "$IO/w.out")" ]
+    grep -Eq " acquired pool=rust class=rust pid=$pw " "$LOG"
+    _finish "$ph" 10
+}
+
+@test "HUP to the helper is forwarded to the command and its descendants, releases the slot and exits 129" {
+    export MOTHER_HEAVY_XCODE_LIMIT=1 MARKER="$MOTHER_ROOT/marker" READY="$MOTHER_ROOT/ready" \
+           ARGFILE="$MOTHER_ROOT/arg" GCFILE="$MOTHER_ROOT/gc"
+    cat > "$_MOCK_BIN/hupchild" <<'SH'
+#!/usr/bin/env bash
+echo $$ >> "$MOTHER_ROOT/pids"
+printf '%s' "$1" > "$ARGFILE"
+trap 'echo HUP >> "$MARKER"; exit 0' HUP
+sleep 30 &
+echo $! > "$GCFILE"
+echo $! >> "$MOTHER_ROOT/pids"
+echo ready > "$READY"
+wait
+SH
+    chmod +x "$_MOCK_BIN/hupchild"
+    spaced="build all  targets --flag='x y'"
+    _bg h mother-heavy-slot xcode -- hupchild "$spaced"; h=$BGPID
+    _until 5 test -f "$READY"
+    _has_owner xcode 1
+    gc=$(cat "$GCFILE")
+    kill -HUP "$h"
+    _finish "$h" 15
+    [ "$RC" -eq 129 ]
+    grep -q HUP "$MARKER"
+    [ "$(cat "$ARGFILE")" = "$spaced" ]
+    run _alive "$gc"
+    [ "$status" -ne 0 ]
+    [ ! -d "$SLOTS/xcode/slot-1" ]
+}
