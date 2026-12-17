@@ -566,26 +566,77 @@ _no_block_stdout() {
     [ "$output" = "archie,perri" ]
 }
 
-@test "concurrent review: reviewer returning exit 2 (parse error) is tolerated" {
+# A claude stub whose output depends on `--agent <name>`: names listed in BAD_AGENTS emit an invalid findings
+# target (review-phase exits 2); every other agent emits a valid, empty findings block.
+_agent_stub() {
+    cat > "$_MOCK_BIN/claude" <<'STUB'
+#!/usr/bin/env bash
+agent=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--agent" ]; then agent="${2:-}"; fi
+    shift
+done
+case " ${BAD_AGENTS:-} " in
+    *" $agent "*)
+        printf 'Review.\n\n```findings\n[{"id":"f1","target":"INVALID","severity":"blocking","summary":"bad"}]\n```\n' ;;
+    *)
+        printf 'Review.\n\n```findings\n[]\n```\n' ;;
+esac
+exit 0
+STUB
+    chmod +x "$_MOCK_BIN/claude"
+}
+
+@test "concurrent review: a sole reviewer returning exit 2 (parse error) produced no review, so the job is held" {
     _make_review_job "conc-parse-err"
-    # An invalid target causes review-phase to return exit 2 (W3 contract).
-    export MOCK_CLAUDE_STDOUT="$(cat <<'EOF'
-Review.
+    _agent_stub
+    export BAD_AGENTS="perri"
 
-\`\`\`findings
-[{"id":"f1","target":"INVALID","severity":"blocking","summary":"bad"}]
-\`\`\`
-EOF
-)"
-
-    # Even with a parse error, the driver must not fail.
     _driver_tick
     [ "$status" -eq 0 ]
 
-    # parse-error reviewer writes no slot → merge-findings returns [] → ship.
-    run jq -r '.pipeline.phase' "$JOBS_DIR/conc-parse-err.json"
-    [ "$output" = "done" ]
     run jq -r '.state' "$JOBS_DIR/conc-parse-err.json"
+    [ "$output" = "awaiting" ]
+    run jq -r '.activity' "$JOBS_DIR/conc-parse-err.json"
+    [ "$output" = "pipeline_blocked" ]
+    run jq -r '.pipeline.phase' "$JOBS_DIR/conc-parse-err.json"
+    [ "$output" = "blocked" ]
+    run jq -r '.needs_attention.reason' "$JOBS_DIR/conc-parse-err.json"
+    [ "$output" = "review_incomplete" ]
+    run jq -r '.needs_attention.note' "$JOBS_DIR/conc-parse-err.json"
+    [ "$output" = "no reviewer produced a review" ]
+    jq -e 'select(.kind == "pipeline_blocked" and .detail.reason == "review_incomplete")' "$EVENTS_DIR/conc-parse-err.jsonl"
+    run bash -c "mother status --format json </dev/null | jq -e '[.needs_attention[] | select(.job_id == \"conc-parse-err\" and .reason == \"review_incomplete\")] | length == 1'"
+    [ "$status" -eq 0 ]
+}
+
+@test "concurrent review: one reviewer parse-erroring while another returns a valid review still ships" {
+    _make_review_job "conc-parse-mix" '.pipeline.reviewers = ["perri","archie"]'
+    _agent_stub
+    export BAD_AGENTS="perri"
+
+    _driver_tick
+    [ "$status" -eq 0 ]
+
+    run jq -r '.pipeline.phase' "$JOBS_DIR/conc-parse-mix.json"
+    [ "$output" = "done" ]
+    run jq -r '.state' "$JOBS_DIR/conc-parse-mix.json"
+    [ "$output" = "succeeded" ]
+    run jq -r '.needs_attention // "none"' "$JOBS_DIR/conc-parse-mix.json"
+    [ "$output" = "none" ]
+}
+
+@test "concurrent review: every reviewer returning empty-but-valid findings ships" {
+    _make_review_job "conc-empty-ok" '.pipeline.reviewers = ["perri","archie"]'
+    _agent_stub
+    unset BAD_AGENTS
+
+    _driver_tick
+    [ "$status" -eq 0 ]
+
+    run jq -r '.pipeline.phase' "$JOBS_DIR/conc-empty-ok.json"
+    [ "$output" = "done" ]
+    run jq -r '.state' "$JOBS_DIR/conc-empty-ok.json"
     [ "$output" = "succeeded" ]
 }
 

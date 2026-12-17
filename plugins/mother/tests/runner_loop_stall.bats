@@ -137,11 +137,11 @@ _assert_clean_bundle() {   # <file> <sentinel>
     [ "$got" = "$want" ] || { echo "GOT: $(echo $got)" >&3; echo "TRACE: $(tr '\n' ' ' < "$MOTHER_TEST_LOOP_PHASE_TRACE")" >&3; false; }
 }
 
-@test "loop marker: loop-phase holds <phase> <epoch> <budget_s> <poll_s> <stall_secs> and loop-tick.ts advances" {
+@test "loop marker: loop-phase holds <phase> <epoch> <budget_s> <poll_s> <stall_secs> [<not_ticking_s>] and loop-tick.ts advances" {
     _start_runner
     _wait_until 20 test -s "$RUNNER_DIR/loop-tick.ts"
     local line; line=$(cat "$RUNNER_DIR/loop-phase")
-    [[ "$line" =~ ^[a-z_]+\ [0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]]
+    [[ "$line" =~ ^[a-z_]+\ [0-9]+\ [0-9]+\ [0-9]+\ [0-9]+(\ [0-9]+)?$ ]]   # the sixth field (not_ticking_s) is optional
     set -- $line
     [ "$4" = "1" ]    # MOTHER_POLL_INTERVAL
     [ "$5" = "2" ]    # MOTHER_RUNNER_STALL_SECS
@@ -254,7 +254,7 @@ _assert_clean_bundle() {   # <file> <sentinel>
 # The watchdog check pass (hermetic: no loop running)
 # ===========================================================================
 
-@test "stall-check: one pass over a stale phase reports once, bounded and without job content; a fresh phase resumes" {
+@test "stall-check: two consecutive stalled passes report once, bounded and without job content; a fresh phase resumes" {
     local sentinel="SENTINEL_SECRET_$$"
     make_job leak-2 running ".title = \"$sentinel\" | .question = \"$sentinel\""
     make_plan "$MOTHER_ROOT/leak2.md"; echo "$sentinel" >> "$MOTHER_ROOT/leak2.md"
@@ -262,6 +262,13 @@ _assert_clean_bundle() {   # <file> <sentinel>
     _fake_runner
     _write_loop dispatch 1000 0 1 2
 
+    # One stalled read is not yet an alarm.
+    run bash -c "mother-runner --stall-check $FAKE >> '$RUNNER_DIR/runner.log' 2>&1"
+    [ "$status" -eq 0 ]
+    [ "$(_stall_log_count)" = "0" ]
+    [ ! -e "$RUNNER_DIR/runner-stalled.json" ]
+
+    # The second consecutive stalled read of the same episode is.
     run bash -c "mother-runner --stall-check $FAKE >> '$RUNNER_DIR/runner.log' 2>&1"
     [ "$status" -eq 0 ]
     [ "$(_stall_log_count)" = "1" ]
@@ -272,7 +279,7 @@ _assert_clean_bundle() {   # <file> <sentinel>
     _assert_clean_bundle "$bundle" "$sentinel"
     [ "$(_event_count runner_stalled)" = "1" ]
 
-    # Same episode, second pass: nothing new.
+    # Same episode, third pass: nothing new.
     mother-runner --stall-check "$FAKE" >> "$RUNNER_DIR/runner.log" 2>&1
     [ "$(_stall_log_count)" = "1" ]
     [ "$(_bundle_count)" = "1" ]
@@ -285,8 +292,10 @@ _assert_clean_bundle() {   # <file> <sentinel>
     _logs_have 'runner loop resumed'
     [ "$(_event_count runner_resumed)" = "1" ]
 
-    # A later stall is a new episode.
+    # A later stall is a new episode (two stalled reads again).
     _write_loop dispatch 1000 0 1 2
+    mother-runner --stall-check "$FAKE" >> "$RUNNER_DIR/runner.log" 2>&1
+    [ "$(_stall_log_count)" = "1" ]
     mother-runner --stall-check "$FAKE" >> "$RUNNER_DIR/runner.log" 2>&1
     [ "$(_stall_log_count)" = "2" ]
     [ "$(_event_count runner_stalled)" = "2" ]
@@ -318,8 +327,10 @@ _assert_clean_bundle() {   # <file> <sentinel>
     _fake_runner
     _write_loop dispatch 1000 0 2 180 1000
     echo "bundle" > "$RUNNER_DIR/stall-1.txt"
-    jq -nc --argjson p "$FAKE" --arg b "$RUNNER_DIR/stall-1.txt" \
-        '{since: 1, phase: "dispatch", phase_since: 1, stalled_s: 1000, bundle: $b, runner_pid: $p}' > "$RUNNER_DIR/runner-stalled.json"
+    # The watchdog's marker names the stuck step by its start epoch (loop-phase field 2).
+    local ps; ps=$(cut -d' ' -f2 "$RUNNER_DIR/loop-phase")
+    jq -nc --argjson p "$FAKE" --arg b "$RUNNER_DIR/stall-1.txt" --argjson ps "$ps" \
+        '{since: 1, phase: "dispatch", phase_since: $ps, stalled_s: 1000, bundle: $b, runner_pid: $p}' > "$RUNNER_DIR/runner-stalled.json"
     run mother status </dev/null
     [[ "$output" == *"runner loop: STALLED in dispatch for "*"s (diagnostics: $RUNNER_DIR/stall-1.txt)"* ]]
     run _loop_json
@@ -327,6 +338,19 @@ _assert_clean_bundle() {   # <file> <sentinel>
     _attn_stalled
     run bash -c "mother status --format json </dev/null | jq -r '.needs_attention[] | select(.kind==\"runner_stalled\") | .job_id'"
     [ "$output" = "" ]
+}
+
+@test "status: a marker left by an earlier stall episode is not shown as this stall's diagnostics" {
+    _fake_runner
+    _write_loop dispatch 1000 0 2 180 1000
+    echo "bundle" > "$RUNNER_DIR/stall-1.txt"
+    jq -nc --argjson p "$FAKE" --arg b "$RUNNER_DIR/stall-1.txt" \
+        '{since: 1, phase: "notify", phase_since: 1, stalled_s: 1000, bundle: $b, runner_pid: $p}' > "$RUNNER_DIR/runner-stalled.json"
+    run mother status </dev/null
+    [[ "$output" == *"runner loop: STALLED in dispatch"* ]]
+    [[ "$output" != *"diagnostics: $RUNNER_DIR/stall-1.txt"* ]]
+    run _loop_json
+    jq -e '.diagnostics == null' <<< "$output"
 }
 
 @test "status: a long phase inside its own budget is still healthy" {
@@ -403,9 +427,9 @@ _reason() { _sj "$1" | jq -r '.reason'; }
     done
 }
 
-@test "status line: a stale loop-tick.ts with a phase past budget + 3 polls also says the runner is not ticking" {
+@test "status line: a stale loop-tick.ts with a phase past budget + the not-ticking slack also says the runner is not ticking" {
     _fake_runner
-    _write_loop dispatch 100 0 2 180 100   # under stall_secs, but ticks stopped long ago
+    _write_loop dispatch 100 0 2 180 100   # under stall_secs, but ticks stopped long ago (slack is 60 s)
     make_job s-q2 queued
     [ "$(_reason s-q2)" = "runner_stalled" ]
 }
@@ -451,6 +475,315 @@ _reason() { _sj "$1" | jq -r '.reason'; }
 }
 
 # ===========================================================================
+# status-lines.json stays honest during a stall
+# ===========================================================================
+
+NT_TEXT="waiting: the runner loop is not ticking (see mother status)"
+Q_TEXT="waiting: queued; the runner promotes it on its next tick"
+
+_sl_text() { jq -r --arg id "$1" '.jobs[$id].text // "absent"' "$RUNNER_DIR/status-lines.json" 2>/dev/null; }
+_sl_reason() { jq -r --arg id "$1" '.jobs[$id].reason // "absent"' "$RUNNER_DIR/status-lines.json" 2>/dev/null; }
+_sl_is() { [ "$(_sl_text "$1")" = "$2" ]; }
+_sl_is_not() { [ "$(_sl_text "$1")" != "absent" ] && [ "$(_sl_text "$1")" != "$2" ]; }
+
+@test "stall-check: while a stall is alarmed every pass keeps status-lines.json saying the loop is not ticking, and recovery restores normal lines" {
+    _fake_runner
+    _write_loop dispatch 1000 0 1 2 1000
+    make_job q-a queued
+
+    mother-runner --stall-check "$FAKE" >> "$RUNNER_DIR/runner.log" 2>&1
+    mother-runner --stall-check "$FAKE" >> "$RUNNER_DIR/runner.log" 2>&1
+    [ "$(_sl_text q-a)" = "$NT_TEXT" ]
+    [ "$(_sl_reason q-a)" = "runner_stalled" ]
+
+    # A job created after the stall began is covered by the next pass.
+    make_job q-b queued
+    mother-runner --stall-check "$FAKE" >> "$RUNNER_DIR/runner.log" 2>&1
+    [ "$(_sl_text q-b)" = "$NT_TEXT" ]
+    [ "$(_sl_text q-a)" = "$NT_TEXT" ]
+
+    # Recovery rewrites normal lines.
+    _write_loop notify 0 0 1 2 0
+    mother-runner --stall-check "$FAKE" >> "$RUNNER_DIR/runner.log" 2>&1
+    [ "$(_sl_text q-a)" = "$Q_TEXT" ]
+    [ "$(_sl_text q-b)" = "$Q_TEXT" ]
+    [ "$(_sl_reason q-a)" = "next" ]
+
+    # The watchdog never signalled the stand-in runner.
+    kill -0 "$FAKE"
+}
+
+@test "watchdog: a live blocked runner gets status-lines.json updated for old and new jobs, and normal lines after it resumes" {
+    make_job live-a queued '.depends_on = ["X"]'
+    _start_runner
+    _block_in dispatch
+    _wait_until 30 _sl_is live-a "$NT_TEXT"
+
+    make_job live-b queued '.depends_on = ["X"]'
+    _wait_until 30 _sl_is live-b "$NT_TEXT"
+
+    _unblock
+    _wait_until 30 _sl_is_not live-a "$NT_TEXT"
+    _wait_until 30 _sl_is_not live-b "$NT_TEXT"
+    kill -0 "$RPID"
+    ! _logs_have 'signal received'
+}
+
+# ===========================================================================
+# One "not ticking" predicate (slack = max(3 * poll, 60))
+# ===========================================================================
+
+@test "not ticking: a 20 s unbudgeted step is healthy everywhere" {
+    _fake_runner
+    _write_loop limiter 20 0 2 180 20
+    make_job nt-1 queued
+    [ "$(_reason nt-1)" != "runner_stalled" ]
+    run mother status </dev/null
+    [[ "$output" == *"runner loop: healthy"* ]]
+    run _loop_json
+    jq -e '.not_ticking == false and .not_ticking_secs == 60' <<< "$output"
+}
+
+@test "not ticking: a 90 s unbudgeted step with a stale tick is not ticking, but not stalled" {
+    _fake_runner
+    _write_loop limiter 90 0 2 180 90
+    make_job nt-2 queued
+    [ "$(_reason nt-2)" = "runner_stalled" ]
+    [ "$(_text nt-2)" = "$NT_TEXT" ]
+    run _loop_json
+    jq -e '.not_ticking == true and .state != "stalled"' <<< "$output"
+    run mother status </dev/null
+    [[ "$output" == *"runner loop: not ticking"* ]]
+    [[ "$output" != *"runner loop: STALLED"* ]]
+}
+
+@test "not ticking: mother list and mother status agree across phase/tick/budget combinations" {
+    _fake_runner
+    make_job ag-1 queued
+    local tuple pa ta bud nt label
+    # No tuple sits within a few seconds below a boundary: each surface reads the clock separately.
+    for tuple in "0 0 0" "20 20 0" "45 45 0" "61 61 0" "90 90 0" "90 10 0" "10 90 0" "100 100 100" "170 100 100" "200 200 100" "500 5 2400" "1000 1000 0"; do
+        set -- $tuple; pa=$1; ta=$2; bud=$3
+        _write_loop dispatch "$pa" "$bud" 2 180 "$ta"
+        nt=$(_loop_json | jq -r .not_ticking)
+        label=$(mother list --format json </dev/null | jq -r '.[] | select(.id=="ag-1") | .status_line')
+        if [ "$nt" = "true" ]; then
+            [ "$label" = "$NT_TEXT" ] || { echo "tuple '$tuple': not_ticking true but label '$label'" >&3; false; }
+        else
+            [ "$label" != "$NT_TEXT" ] || { echo "tuple '$tuple': not_ticking false but label is the not-ticking text" >&3; false; }
+        fi
+    done
+}
+
+@test "not ticking: MOTHER_RUNNER_NOT_TICKING_SECS lowers the slack in both surfaces" {
+    _fake_runner
+    export MOTHER_RUNNER_NOT_TICKING_SECS=10
+    _write_loop limiter 20 0 2 180 20
+    make_job nt-3 queued
+    [ "$(_text nt-3)" = "$NT_TEXT" ]
+    run _loop_json
+    jq -e '.not_ticking == true and .not_ticking_secs == 10' <<< "$output"
+    run mother status </dev/null
+    [[ "$output" == *"runner loop: not ticking"* ]]
+}
+
+@test "not ticking: a sixth loop-phase field overrides the slack" {
+    _fake_runner
+    local now; now=$(_now)
+    printf 'limiter %s 0 2 180 15\n' $((now - 20)) > "$RUNNER_DIR/loop-phase"
+    echo $((now - 20)) > "$RUNNER_DIR/loop-tick.ts"
+    run _loop_json
+    jq -e '.not_ticking == true and .not_ticking_secs == 15' <<< "$output"
+}
+
+# ===========================================================================
+# Sleep/wake guard and two-read alarm (injected clock)
+# ===========================================================================
+
+T0=2000000000
+
+_loop_at() {   # <phase> <phase epoch> [tick epoch]
+    printf '%s %s 0 1 180\n' "$1" "$2" > "$RUNNER_DIR/loop-phase"
+    echo "${3:-$2}" > "$RUNNER_DIR/loop-tick.ts"
+}
+_pass_at() {   # <epoch>
+    MOTHER_TEST_NOW="$1" mother-runner --stall-check "$FAKE" >> "$RUNNER_DIR/runner.log" 2>&1
+}
+_wd_setup() {
+    export MOTHER_RUNNER_STALL_CHECK_SECS=30 MOTHER_RUNNER_STALL_SECS=180
+    _fake_runner
+}
+
+@test "watchdog wake guard: a pass after a long gap is skipped, and a recovered loop is never alarmed" {
+    _wd_setup
+    _loop_at dispatch $((T0 - 1)) "$T0"
+    _pass_at "$T0"
+    [ "$(_stall_log_count)" = "0" ]
+
+    # Laptop slept: the phase looks 3605 s old, but the gap since the last pass is 3600 s.
+    _loop_at dispatch $((T0 - 5)) "$T0"
+    _pass_at $((T0 + 3600))
+    _logs_have 'watchdog: skipped a pass'
+    [ "$(_stall_log_count)" = "0" ]
+    _no_stalled_file
+    [ "$(_bundle_count)" = "0" ]
+
+    # The loop moved on after waking.
+    _loop_at dispatch $((T0 + 3610))
+    _pass_at $((T0 + 3630))
+    [ "$(_stall_log_count)" = "0" ]
+    _no_stalled_file
+    [ "$(_bundle_count)" = "0" ]
+}
+
+@test "watchdog wake guard: a genuinely stuck step is alarmed on the second stalled read after the skipped pass" {
+    _wd_setup
+    _loop_at dispatch $((T0 - 1)) "$T0"
+    _pass_at "$T0"
+
+    _loop_at dispatch $((T0 - 5)) "$T0"
+    _pass_at $((T0 + 3600))
+    _logs_have 'watchdog: skipped a pass'
+    _no_stalled_file
+
+    _pass_at $((T0 + 3630))
+    [ "$(_stall_log_count)" = "0" ]
+    _no_stalled_file
+
+    _pass_at $((T0 + 3660))
+    [ "$(_stall_log_count)" = "1" ]
+    _has_stalled_file
+}
+
+@test "watchdog: a stalled read followed by a healthy read is not an alarm" {
+    _wd_setup
+    _loop_at dispatch $((T0 - 1000)) "$T0"
+    _pass_at "$T0"
+    _loop_at dispatch $((T0 + 25)) "$T0"
+    _pass_at $((T0 + 30))
+    [ "$(_stall_log_count)" = "0" ]
+    _no_stalled_file
+    # A stalled read after the healthy one starts the count again.
+    _loop_at dispatch $((T0 - 1000)) "$T0"
+    _pass_at $((T0 + 60))
+    [ "$(_stall_log_count)" = "0" ]
+    _no_stalled_file
+}
+
+@test "watchdog: a change of stalled phase between reads resets the two-read count" {
+    _wd_setup
+    _loop_at dispatch $((T0 - 1000)) "$T0"
+    _pass_at "$T0"
+    _loop_at limiter $((T0 - 900)) "$T0"
+    _pass_at $((T0 + 30))
+    [ "$(_stall_log_count)" = "0" ]
+    _no_stalled_file
+    _pass_at $((T0 + 60))
+    [ "$(_stall_log_count)" = "1" ]
+    _has_stalled_file
+}
+
+# ===========================================================================
+# Bundle pruning, watchdog liveness, last stall
+# ===========================================================================
+
+@test "watchdog: at most 10 stall bundles are kept, the newest by epoch" {
+    _fake_runner
+    local i
+    for i in $(seq 1 12); do
+        printf 'old bundle\n' > "$RUNNER_DIR/stall-$(printf '10000000%02d' "$i").txt"
+    done
+    _write_loop dispatch 1000 0 1 2
+    mother-runner --stall-check "$FAKE" >> "$RUNNER_DIR/runner.log" 2>&1
+    mother-runner --stall-check "$FAKE" >> "$RUNNER_DIR/runner.log" 2>&1
+    local bundle; bundle=$(jq -r .bundle "$RUNNER_DIR/runner-stalled.json")
+    _wait_until 20 test -s "$bundle"
+    _wait_until 20 bash -c "[ \"\$(ls '$RUNNER_DIR'/stall-*.txt | grep -c .)\" -le 10 ]"
+    [ "$(_bundle_count)" -le 10 ]
+    [ -s "$bundle" ]
+    [ -e "$RUNNER_DIR/stall-1000000012.txt" ]
+    [ -e "$RUNNER_DIR/stall-1000000011.txt" ]
+    [ ! -e "$RUNNER_DIR/stall-1000000001.txt" ]
+    [ ! -e "$RUNNER_DIR/stall-1000000002.txt" ]
+    [ ! -e "$RUNNER_DIR/stall-1000000003.txt" ]
+}
+
+@test "doctor and status: the stall watchdog is reported not running when there is no live watchdog" {
+    _fake_runner
+    _write_loop dispatch 0 0 2 180 1
+    run mother doctor </dev/null
+    [[ "$output" == *"stall watchdog: not running"* ]]
+    [ "$(_loop_json | jq -r .watchdog)" = "not_running" ]
+}
+
+@test "doctor and status: a live process named by stall-watchdog.pid with its start time is reported alive" {
+    _fake_runner
+    _write_loop dispatch 0 0 2 180 1
+    sleep 300 3>&- >/dev/null 2>&1 &
+    local p=$!
+    echo "$p" >> "$PIDS"
+    local ls; ls=$(ps -o lstart= -p "$p" | tr -s ' ' | sed 's/^ *//;s/ *$//')
+    echo "$p $ls" > "$RUNNER_DIR/stall-watchdog.pid"
+    run mother doctor </dev/null
+    [[ "$output" == *"stall watchdog: alive"* ]]
+    [ "$(_loop_json | jq -r .watchdog)" = "alive" ]
+
+    # The same pid with a different start time (a reused pid) is not the watchdog.
+    echo "$p Thu Jan  1 00:00:00 1970" > "$RUNNER_DIR/stall-watchdog.pid"
+    [ "$(_loop_json | jq -r .watchdog)" = "not_running" ]
+}
+
+@test "doctor and status: a live runner's own watchdog is reported alive" {
+    _start_runner
+    _wait_until 15 test -s "$RUNNER_DIR/stall-watchdog.pid"
+    [ "$(_loop_json | jq -r .watchdog)" = "alive" ]
+    run mother doctor </dev/null
+    [[ "$output" == *"stall watchdog: alive"* ]]
+}
+
+@test "status: last_stall is null with no stall, and names the newest stall after one" {
+    _fake_runner
+    _write_loop dispatch 1000 0 1 2 1000
+    [ "$(_loop_json | jq -c .last_stall)" = "null" ]
+    run mother status </dev/null
+    [[ "$output" != *"last stall:"* ]]
+
+    mother-runner --stall-check "$FAKE" >> "$RUNNER_DIR/runner.log" 2>&1
+    mother-runner --stall-check "$FAKE" >> "$RUNNER_DIR/runner.log" 2>&1
+    [ "$(_stall_log_count)" = "1" ]
+    run _loop_json
+    jq -e '.last_stall.phase == "dispatch" and (.last_stall.stalled_s >= 1000) and (.last_stall.ts != null) and (.last_stall.bundle | type == "string")' <<< "$output"
+    run mother status </dev/null
+    [[ "$output" == *"last stall:"* ]]
+}
+
+# ===========================================================================
+# Reviewer bound derived from the review-phase caps
+# ===========================================================================
+
+_cfg() { mother-runner --publish-config-tick >/dev/null 2>&1; jq -r ".$1" "$RUNNER_DIR/effective-config.json"; }
+
+@test "config: the pipeline reviewer bound defaults to a value derived from the review-phase caps" {
+    unset MOTHER_PIPELINE_REVIEW_TIMEOUT MOTHER_BACKOFF_MAX_S MOTHER_REVIEW_RATELIMIT_RETRIES MOTHER_PIPELINE_REVIEW_RUN_S
+    [ "$(_cfg pipeline_review_timeout_s)" = "7500" ]
+    [ "$(_cfg pipeline_review_timeout_source)" = "derived" ]
+}
+
+@test "config: the derived reviewer bound follows the backoff and retry caps" {
+    unset MOTHER_PIPELINE_REVIEW_TIMEOUT MOTHER_PIPELINE_REVIEW_RUN_S
+    export MOTHER_BACKOFF_MAX_S=100 MOTHER_REVIEW_RATELIMIT_RETRIES=0
+    [ "$(_cfg pipeline_review_timeout_s)" = "1900" ]
+    [ "$(_cfg pipeline_review_timeout_source)" = "derived" ]
+}
+
+@test "config: MOTHER_PIPELINE_REVIEW_TIMEOUT wins and is reported as env" {
+    unset MOTHER_BACKOFF_MAX_S MOTHER_REVIEW_RATELIMIT_RETRIES MOTHER_PIPELINE_REVIEW_RUN_S
+    export MOTHER_PIPELINE_REVIEW_TIMEOUT=50
+    [ "$(_cfg pipeline_review_timeout_s)" = "50" ]
+    [ "$(_cfg pipeline_review_timeout_source)" = "env" ]
+}
+
+# ===========================================================================
 # Pipeline reviewer bound
 # ===========================================================================
 
@@ -473,7 +806,7 @@ _pipeline_setup() {
     echo $! >> "$PIDS"
 }
 
-@test "pipeline review: a reviewer that never exits is cut at MOTHER_PIPELINE_REVIEW_TIMEOUT and the pipeline continues" {
+@test "pipeline review: a sole reviewer that never exits is cut at MOTHER_PIPELINE_REVIEW_TIMEOUT and the job is held, not shipped" {
     _pipeline_setup
     make_pipeline_job hang-1 marty \
         '.repo_path = "'"$TEST_REPO_DIR"'" | .pipeline.reviewers = ["perri"] | .pipeline.review_cycle = 0 | .pipeline.cycle_cap = 3'
@@ -488,14 +821,14 @@ _pipeline_setup() {
     [ $((e - s)) -lt 25 ]    # the stub sleeps 60s
     [[ "$output" == *"pipeline: hang-1: reviewer perri timed out after 2s (treated as no findings)"* ]]
 
-    # Same outcome as a reviewer that exited non-zero: no findings, the pipeline ships.
-    [ "$(jq -r .pipeline.phase "$JOBS_DIR/hang-1.json")" = "done" ]
-    [ "$(jq -r .state "$JOBS_DIR/hang-1.json")" = "succeeded" ]
+    # Nothing reviewed the change, so it must not ship.
+    [ "$(jq -r .pipeline.phase "$JOBS_DIR/hang-1.json")" = "blocked" ]
+    [ "$(jq -r .state "$JOBS_DIR/hang-1.json")" = "awaiting" ]
 }
 
 @test "pipeline review: a reviewer that finishes inside the bound is not reported as timed out" {
     _pipeline_setup
-    printf '#!/usr/bin/env bash\nexit 0\n' > "$_MOCK_BIN/claude"
+    printf '#!/usr/bin/env bash\nprintf "Review.\\n\\n```findings\\n[]\\n```\\n"\nexit 0\n' > "$_MOCK_BIN/claude"
     make_pipeline_job fast-1 marty \
         '.repo_path = "'"$TEST_REPO_DIR"'" | .pipeline.reviewers = ["perri"] | .pipeline.review_cycle = 0 | .pipeline.cycle_cap = 3'
     jq '.pipeline.phase = "review" | .state = "succeeded"' "$JOBS_DIR/fast-1.json" > "$JOBS_DIR/fast-1.json.new"
@@ -503,4 +836,85 @@ _pipeline_setup() {
     MOTHER_PIPELINE_REVIEW_TIMEOUT=30 run mother-runner --driver-tick
     [ "$status" -eq 0 ]
     [[ "$output" != *"timed out"* ]]
+    [ "$(jq -r .pipeline.phase "$JOBS_DIR/fast-1.json")" = "done" ]
+    [ "$(jq -r .state "$JOBS_DIR/fast-1.json")" = "succeeded" ]
+}
+
+# A claude stub: agents named in HANG_AGENTS hang (their pid is recorded in $PIDS for exact teardown); the rest
+# print a valid, empty findings block.
+_selective_stub() {
+    export PIDS
+    cat > "$_MOCK_BIN/claude" <<'STUB'
+#!/usr/bin/env bash
+agent=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--agent" ]; then agent="${2:-}"; fi
+    shift
+done
+case " ${HANG_AGENTS:-} " in
+    *" $agent "*) echo $$ >> "$PIDS"; exec sleep 60 ;;
+esac
+printf 'Review.\n\n```findings\n[]\n```\n'
+exit 0
+STUB
+    chmod +x "$_MOCK_BIN/claude"
+}
+
+_review_job() {   # <id> <reviewers json>
+    make_pipeline_job "$1" marty \
+        '.repo_path = "'"$TEST_REPO_DIR"'" | .pipeline.reviewers = '"$2"' | .pipeline.review_cycle = 0 | .pipeline.cycle_cap = 3'
+    jq '.pipeline.phase = "review" | .state = "succeeded"' "$JOBS_DIR/$1.json" > "$JOBS_DIR/$1.json.new"
+    mv "$JOBS_DIR/$1.json.new" "$JOBS_DIR/$1.json"
+}
+
+@test "pipeline review: when every reviewer times out the job is held as review_incomplete" {
+    _pipeline_setup
+    _selective_stub
+    export HANG_AGENTS="perri archie"
+    _review_job all-hang '["perri","archie"]'
+
+    local s e
+    s=$(_now)
+    MOTHER_PIPELINE_REVIEW_TIMEOUT=2 run mother-runner --driver-tick
+    e=$(_now)
+    [ "$status" -eq 0 ]
+    [ $((e - s)) -lt 25 ]
+
+    local f="$JOBS_DIR/all-hang.json"
+    [ "$(jq -r .state "$f")" = "awaiting" ]
+    [ "$(jq -r .activity "$f")" = "pipeline_blocked" ]
+    [ "$(jq -r .pipeline.phase "$f")" = "blocked" ]
+    [ "$(jq -r .needs_attention.reason "$f")" = "review_incomplete" ]
+    [ "$(jq -r .needs_attention.note "$f")" = "no reviewer produced a review" ]
+    jq -e 'select(.kind == "pipeline_blocked" and .detail.reason == "review_incomplete")' "$EVENTS_DIR/all-hang.jsonl"
+    run bash -c "mother status --format json </dev/null | jq -e '[.needs_attention[] | select(.job_id == \"all-hang\" and .reason == \"review_incomplete\")] | length == 1'"
+    [ "$status" -eq 0 ]
+}
+
+@test "pipeline review: one of three reviewers timing out does not hold the job; it ships" {
+    _pipeline_setup
+    _selective_stub
+    export HANG_AGENTS="archie"
+    _review_job one-hang '["perri","archie","cody"]'
+
+    MOTHER_PIPELINE_REVIEW_TIMEOUT=10 run mother-runner --driver-tick
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"reviewer archie timed out after 10s"* ]]
+
+    local f="$JOBS_DIR/one-hang.json"
+    [ "$(jq -r .pipeline.phase "$f")" = "done" ]
+    [ "$(jq -r .state "$f")" = "succeeded" ]
+    [ "$(jq -r '.needs_attention // "none"' "$f")" = "none" ]
+}
+
+@test "pipeline review: every reviewer returning empty-but-valid findings ships" {
+    _pipeline_setup
+    _selective_stub
+    export HANG_AGENTS=""
+    _review_job all-ok '["perri","archie"]'
+
+    MOTHER_PIPELINE_REVIEW_TIMEOUT=30 run mother-runner --driver-tick
+    [ "$status" -eq 0 ]
+    [ "$(jq -r .pipeline.phase "$JOBS_DIR/all-ok.json")" = "done" ]
+    [ "$(jq -r .state "$JOBS_DIR/all-ok.json")" = "succeeded" ]
 }
