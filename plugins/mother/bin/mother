@@ -70,6 +70,7 @@ source "$MOTHER_LIB_DIR/state.sh"
 # shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/attention.sh" ]     && source "$MOTHER_LIB_DIR/attention.sh"
 # shellcheck source=/dev/null
+[ -r "$MOTHER_LIB_DIR/runner_loop.sh" ]   && source "$MOTHER_LIB_DIR/runner_loop.sh"
 [ -r "$MOTHER_LIB_DIR/status_line.sh" ]   && source "$MOTHER_LIB_DIR/status_line.sh"
 # shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/failure-route.sh" ]  && source "$MOTHER_LIB_DIR/failure-route.sh"
@@ -1435,13 +1436,21 @@ _status_overview() {
     local rust_dirs
     rust_dirs=$(jq -c 'select(type == "object")' "$RUNNER_DIR/cargo-targets.json" 2>/dev/null) || rust_dirs=""
     [ -n "$rust_dirs" ] || rust_dirs="null"
+    # Is the runner's main loop ticking (lib/runner_loop.sh)? null only if the lib is missing.
+    local runner_loop="null"
+    if type mother_runner_loop_json >/dev/null 2>&1; then
+        runner_loop=$(mother_runner_loop_json) || runner_loop="null"
+        [ -n "$runner_loop" ] || runner_loop="null"
+    fi
     if [ "$format" = "json" ]; then
         jq -nc --argjson counts "$counts" --argjson awaiting "$awaiting" --argjson na "$items" \
             --argjson conc "$conc" --argjson rust "$rust_dirs" --argjson lim "$limiter" --argjson dm "$dmode" \
-            '{counts: $counts, awaiting: $awaiting, needs_attention: $na, concurrency: $conc, dispatch_mode: $dm, limiter: $lim, rust_build_dirs: $rust}'
+            --argjson rl "$runner_loop" \
+            '{counts: $counts, awaiting: $awaiting, needs_attention: $na, concurrency: $conc, dispatch_mode: $dm, limiter: $lim, rust_build_dirs: $rust, runner_loop: $rl}'
         return 0
     fi
 
+    type mother_runner_loop_text >/dev/null 2>&1 && mother_runner_loop_text
     mother_drain_status_line
     echo "Concurrency: $(printf '%s' "$conc" | jq -r '"\(.value) (source: \(.source)\(if .daemon then "" else "; daemon not running, resolved from this shell" end))"')"
     _status_rust_dirs_line "$rust_dirs"
@@ -5655,6 +5664,12 @@ cmd_doctor() {
     else
         echo "mother doctor: scripts/doctor.sh not found under $plugin_dir" >&2
         rc=1
+    fi
+
+    # Is the runner's main loop ticking? A stalled loop fails the doctor (nothing is dispatched).
+    if type mother_runner_loop_text >/dev/null 2>&1; then
+        mother_runner_loop_text
+        [ "$RL_STATE" != stalled ] || rc=1
     fi
 
     # crew config: every distinct repo among non-archived jobs, plus cwd's repo.
