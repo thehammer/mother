@@ -71,6 +71,7 @@ source "$MOTHER_LIB_DIR/state.sh"
 [ -r "$MOTHER_LIB_DIR/attention.sh" ]     && source "$MOTHER_LIB_DIR/attention.sh"
 # shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/runner_loop.sh" ]   && source "$MOTHER_LIB_DIR/runner_loop.sh"
+# shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/status_line.sh" ]   && source "$MOTHER_LIB_DIR/status_line.sh"
 # shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/failure-route.sh" ]  && source "$MOTHER_LIB_DIR/failure-route.sh"
@@ -1667,11 +1668,16 @@ cmd_status() {
         if [ "$activity" = "pipeline_blocked" ]; then
             echo ""
             echo "⚠️  [PIPELINE-BLOCKED] This job requires human review."
-            echo "   The pipeline review found issues it could not resolve automatically."
-            echo "   Outstanding findings:"
-            jq -r '.pipeline.findings // [] | .[] |
-                "     - [\(.severity)] \(.summary)\(if .location then " (" + .location + ")" else "" end)"' \
-                "$job_file"
+            if [ "$(jq -r '(.needs_attention | objects | .reason) // ""' "$job_file")" = "review_incomplete" ]; then
+                echo "   No reviewer produced a review this cycle (all timed out or errored): nothing was reviewed."
+                echo "   The reviewer logs are in $LOGS_DIR/$id.pipeline-review.log and $LOGS_DIR/$id.review-*.log."
+            else
+                echo "   The pipeline review found issues it could not resolve automatically."
+                echo "   Outstanding findings:"
+                jq -r '.pipeline.findings // [] | .[] |
+                    "     - [\(.severity)] \(.summary)\(if .location then " (" + .location + ")" else "" end)"' \
+                    "$job_file"
+            fi
             echo "   Options:"
             echo "     mother resume $id \"<guidance>\"   — resume with instructions for the agents"
             echo "     mother resume $id \"SHIP\"          — force ship despite findings"
@@ -2525,7 +2531,7 @@ _retry_locked() {
         | .adherence_attempts = 0
         | .adherence_sha_runs = 0
         | .adherence_consecutive_timeouts = 0
-        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "adherence_timeout_capped", "unpushed_commit")) then .needs_attention = null else . end)
+        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "adherence_timeout_capped", "unpushed_commit", "review_incomplete")) then .needs_attention = null else . end)
         | .failure_routed = null
         | .not_before = null | .backoff_count = null | .backoff_first_at = null
         | (if $hold == 1 then .activity = null | .operator_hold = null else . end)
@@ -2620,7 +2626,7 @@ cmd_escalate() {
         | .adherence_attempts = 0
         | .adherence_sha_runs = 0
         | .adherence_consecutive_timeouts = 0
-        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "adherence_timeout_capped", "unpushed_commit")) then .needs_attention = null else . end)
+        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "adherence_timeout_capped", "unpushed_commit", "review_incomplete")) then .needs_attention = null else . end)
         | .force_start = null
         | .force_ignore_deps = null
         | .not_before = null | .backoff_count = null | .backoff_first_at = null
@@ -2820,7 +2826,7 @@ HITEOF
         | .adherence_attempts = 0
         | .adherence_sha_runs = 0
         | .adherence_consecutive_timeouts = 0
-        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "adherence_timeout_capped", "unpushed_commit")) then .needs_attention = null else . end)
+        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "adherence_timeout_capped", "unpushed_commit", "review_incomplete")) then .needs_attention = null else . end)
         | .failure_reason = null
         | .failure_routed = null
         ' "$job_file") || _die "reconcile: jq update failed"
@@ -4476,7 +4482,7 @@ cmd_resume() {
         | .not_before = null | .backoff_count = null | .backoff_first_at = null
         | (if (.limiter|type) == "object" then .limiter |= del(.wait) else . end)
         | (if $skip == "1" then .skip_gates_once = {by: "owner", at: $ts} else . end)
-        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "adherence_timeout_capped", "unpushed_commit")) then .needs_attention = null else . end)
+        | (if (((.needs_attention | objects | .reason) // "") | IN("adherence_loop_capped", "adherence_timeout_capped", "unpushed_commit", "review_incomplete")) then .needs_attention = null else . end)
         | .state = "ready"
         | '"$(_decision_resume_jq "$decision_kind")"'
         | '"$MOTHER_DECISION_RESOLVE_JQ"
@@ -5670,6 +5676,8 @@ cmd_doctor() {
     if type mother_runner_loop_text >/dev/null 2>&1; then
         mother_runner_loop_text
         [ "$RL_STATE" != stalled ] || rc=1
+        # A watchdog that died on its own is otherwise invisible (the loop keeps ticking without it).
+        echo "stall watchdog: $(mother_stall_watchdog_state | tr '_' ' ')"
     fi
 
     # crew config: every distinct repo among non-archived jobs, plus cwd's repo.
