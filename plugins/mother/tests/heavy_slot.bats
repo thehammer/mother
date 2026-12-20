@@ -834,3 +834,88 @@ SH
     _no_overlap a b
     [ "$(grep -c ' acquired pool=xcode ' "$LOG")" -eq 2 ]
 }
+
+@test "an ownerless slot above a lowered limit is reclaimed after the grace period" {
+    export MOTHER_HEAVY_RUST_LIMIT=1 MOTHER_HEAVY_OWNERLESS_GRACE_S=2
+    mkdir -p "$SLOTS/rust/slot-2"   # left by a SIGKILL between removing the owner and the rmdir; limit was 2
+    # Within the grace period the stray dir still counts against the lowered limit (pool full).
+    run --separate-stderr mother-heavy-slot rust --timeout 1 -- echo ran
+    [ "$status" -eq 75 ]
+    [ -d "$SLOTS/rust/slot-2" ]
+    run --separate-stderr mother-heavy-slot rust --timeout 6 -- echo ran
+    [ "$status" -eq 0 ]
+    [ "$output" = "ran" ]
+    [ ! -d "$SLOTS/rust/slot-2" ]
+    grep -Eq ' reclaimed pool=rust .*slot=slot-2 why=ownerless' "$LOG"
+}
+
+@test "an ownerless slot above the limit stops blocking the pool once reclaimed" {
+    export MOTHER_HEAVY_RUST_LIMIT=1 MOTHER_HEAVY_OWNERLESS_GRACE_S=1
+    mkdir -p "$SLOTS/rust/slot-2"
+    _hold_slot rust
+    _until 5 _has_owner rust 1
+    run --separate-stderr mother-heavy-slot rust --timeout 4 -- echo ran
+    [ "$status" -eq 75 ]            # slot-1 is live; slot-2 must not have been stolen as a free slot
+    [ ! -d "$SLOTS/rust/slot-2" ]
+    grep -Eq 'reclaimed pool=rust .*slot=slot-2 why=ownerless' "$LOG"
+}
+
+@test "heavy prune removes an empty ownerless slot dir older than the grace period; doctor shows it stale" {
+    export MOTHER_HEAVY_RUST_LIMIT=1 MOTHER_HEAVY_OWNERLESS_GRACE_S=60
+    mkdir -p "$SLOTS/rust/slot-2"
+    run mother heavy prune
+    [ -d "$SLOTS/rust/slot-2" ]     # fresh: may still be being created
+    run mother doctor
+    [[ "$output" != *"stale: rust slot 2"* ]]
+    touch -t 200001010000 "$SLOTS/rust/slot-2"
+    run mother doctor
+    [[ "$output" == *"stale: rust slot 2"*"fix: mother heavy prune"* ]]
+    run mother heavy prune
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"removed stale slot rust/slot-2 (no owner)"* ]]
+    [ ! -d "$SLOTS/rust/slot-2" ]
+}
+
+@test "the helper exits and releases its slot when the process that started it is killed" {
+    export MOTHER_HEAVY_RUST_LIMIT=1 MOTHER_HEAVY_PARENT_POLL_S=0.5
+    : > "$MOTHER_ROOT/pids"
+    _bg parent bash -c 'mother-heavy-slot rust -- hold 30 & wait'
+    parent=$BGPID
+    _until 5 _has_owner rust 1
+    helper=$(cut -f1 "$SLOTS/rust/slot-1/owner")
+    _until 5 test -s "$MOTHER_ROOT/pids"
+    sleeper=$(head -1 "$MOTHER_ROOT/pids")
+    _alive "$helper"
+    _alive "$sleeper"
+    kill -9 "$parent"               # what a killed Bash tool call looks like to the helper
+    _until 10 sh -c "! kill -0 $helper 2>/dev/null"
+    ! _alive "$helper"
+    ! _alive "$sleeper"             # the command's tree went with it
+    [ ! -d "$SLOTS/rust/slot-1" ]   # released, not left for a stale reclaim
+}
+
+@test "a waiting helper whose parent is killed gives up its ticket and exits" {
+    export MOTHER_HEAVY_RUST_LIMIT=1 MOTHER_HEAVY_PARENT_POLL_S=0.5
+    _hold_slot rust
+    _until 5 _has_owner rust 1
+    _bg parent bash -c 'mother-heavy-slot rust -- echo ran & echo $! > "$MOTHER_ROOT/waiter.pid"; wait'
+    parent=$BGPID
+    _until 5 _has_ticket rust
+    waiter=$(cat "$MOTHER_ROOT/waiter.pid")
+    kill -9 "$parent"
+    _until 10 sh -c "! kill -0 $waiter 2>/dev/null"
+    ! _alive "$waiter"
+    ! _has_ticket rust
+    _alive "$HOLDER"                # the live holder is untouched
+}
+
+@test "a malformed waiter ticket past the grace period is pruned, a fresh one is left" {
+    export MOTHER_HEAVY_RUST_LIMIT=1 MOTHER_HEAVY_OWNERLESS_GRACE_S=60
+    mkdir -p "$SLOTS/rust/waiters"
+    : > "$SLOTS/rust/waiters/0000000001-$$"
+    run mother heavy prune
+    [ -f "$SLOTS/rust/waiters/0000000001-$$" ]
+    touch -t 200001010000 "$SLOTS/rust/waiters/0000000001-$$"
+    run mother heavy prune
+    [ ! -f "$SLOTS/rust/waiters/0000000001-$$" ]
+}

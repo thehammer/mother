@@ -65,7 +65,8 @@ exit status and stdin pass through.
   pool already held runs straight away, so a repo script that wraps itself in `mother heavy` cannot
   deadlock a limit-1 pool. **Don't nest different classes** (`mother heavy rust -- mother heavy xcode --
   ...`): the outer slot is held while the inner one waits, which wastes a slot and can deadlock two such
-  nestings against each other.
+  nestings against each other (one process holding xcode and wanting rust, another holding rust and wanting
+  xcode, each waits until its `--timeout` runs out and exits 75).
 
 For agents and sessions outside this repo, paste this line into the agent definition:
 
@@ -115,6 +116,15 @@ All three are pure reads of the slot tree: no reclaim, no pruning.
   `mother heavy prune` removes stale slots and tickets on demand and prints what it removed, or why it
   could not (a slot dir holding other files, such as a `.DS_Store`, cannot be reclaimed: remove that file
   by hand; until then the helper runs that pool's commands unslotted with a warning).
+- **Ownerless dirs above a lowered limit** (rust 2 -> 1, a SIGKILL between the owner removal and the `rmdir`)
+  are reclaimed on the same 5 s rule as any other; `mother heavy prune` removes an empty ownerless dir whose
+  mtime is older than the grace period, and `mother doctor` lists it as stale. A malformed or empty waiter
+  ticket older than the grace period is removed the same way.
+- **A killed caller.** The helper watches its parent (`MOTHER_HEAVY_PARENT_POLL_S`, default 2 s). If the
+  process that started it dies (a Bash tool call that timed out, a gate watchdog's `kill -9`), the helper
+  stops the command's tree, frees the slot or ticket and exits 129. Prefer `--timeout` below the tool
+  timeout so the exit is a clean 75.
+- A second TERM while the helper is stopping the command is ignored: the slot is held until the command is gone.
 - **A live holder is never stolen**, not by the helper, `prune`, `status` or `doctor`. If one has run too
   long, find its pid in `mother heavy status` and decide whether that build should stop. If so, stop
   **that one process** yourself, by exact pid (`kill <pid>`). The helper forwards the signal to its command

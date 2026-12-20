@@ -225,3 +225,18 @@ sys.exit(0 if iv[0][1] <= iv[1][0] else 1)' "$TS"
     [ "$status" -eq 0 ]
     [ "$output" = $'20\n450\n2700\n0' ]
 }
+
+@test "a gate that waited for a slot keeps its full command budget: waited, then slow is not recorded failed" {
+    export MOTHER_HEAVY_RUST_LIMIT=1 MOTHER_HEAVY_GATE_MAX_WAIT_S=3
+    printf '#!/usr/bin/env bash\nsleep 11\n' > "$_MOCK_BIN/cargo"
+    mother-heavy-slot rust -- hold 2 >/dev/null 2>&1 3>&- </dev/null &
+    echo $! >> "$PIDS"
+    _until 5 _has_owner rust 1
+    # timeout_s 13: the slot wait (about 2 s) plus an 11 s build exceeds 13 s, but is within the budget the
+    # command has once it holds a slot.
+    _write_crew "$(_check build 'cargo build' '{"timeout_s": 13}')"
+    _gates
+    [ "$status" -eq 0 ]
+    _log_has ' acquired pool=rust .*waited=[1-9]'
+    [ "$(_res build result)" = "passed" ]
+}

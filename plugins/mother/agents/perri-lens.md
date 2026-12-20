@@ -32,6 +32,8 @@ through that lens and nothing else.
   `mother heavy rust -- cargo test`, `mother heavy heavy -- <cmd>`. If it prints
   `waiting for heavy slot`, wait; do not kill other holders. Exit 75 means the
   slot wait timed out and the command did not run.
+  Pass `--timeout <secs>` shorter than your Bash tool timeout, or use `run_in_background`;
+  a killed call makes the helper stop its command and free the slot within a couple of seconds.
 
 ## Evidence
 

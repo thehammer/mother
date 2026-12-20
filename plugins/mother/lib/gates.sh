@@ -237,13 +237,16 @@ _gates_run_sandbox_check() {
 # would send the worker off to "fix" code that is fine.
 _gates_run_local_check() {
     local name="$1" blocking="$2" run="$3" timeout_s="$4" work_dir="$5" out_dir="$6" tmp_prefix="$7"
-    local log="$out_dir/$name.log" started dur class heavy_status="" status_file="$out_dir/$name.heavy"
+    local log="$out_dir/$name.log" started dur class wait_s heavy_status="" status_file="$out_dir/$name.heavy"
     class=$(_gates_heavy_class "$run")
     started=$SECONDS
     if [ -n "$class" ]; then
         rm -f "$status_file"
-        mother_watchdog_run "$timeout_s" "$tmp_prefix" "$work_dir" _gates_exec_any "$log" "$run" \
-            "$class" "$(_gates_heavy_wait "$timeout_s")" "$name" "$status_file"
+        # The watchdog covers the slot wait PLUS the command's full budget: a gate that waited for a slot
+        # and then ran out its own timeout is an ordinary failure, but one the wait starved of time is not.
+        wait_s=$(_gates_heavy_wait "$timeout_s")
+        mother_watchdog_run $((timeout_s + wait_s)) "$tmp_prefix" "$work_dir" _gates_exec_any "$log" "$run" \
+            "$class" "$wait_s" "$name" "$status_file"
         [ -f "$status_file" ] && heavy_status=$(cat "$status_file" 2>/dev/null)
         rm -f "$status_file"
     else

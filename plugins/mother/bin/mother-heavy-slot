@@ -93,19 +93,25 @@ _fail_open() {
     local why="$1"
     shift
     _cleanup_ticket
+    _stop_watcher
     echo "heavy slot $pool: unavailable ($why); running unslotted" >&2
     _heavy_log unslotted "$pool" "$class" "$$" "$job" "$label" "why=$(printf '%s' "$why" | tr ' ' '_')"
     trap - EXIT INT TERM HUP
     exec "$@"
 }
 
-TICKET="" SLOT="" CHILD="" ACQUIRED_S=0
+TICKET="" SLOT="" CHILD="" ACQUIRED_S=0 WATCHER=""
+_stop_watcher() {
+    [ -n "$WATCHER" ] && kill "$WATCHER" 2>/dev/null
+    WATCHER=""
+}
 _cleanup_ticket() {
     [ -n "$TICKET" ] && rm -f "$TICKET" 2>/dev/null
     TICKET=""
 }
 _release() {
     _cleanup_ticket
+    _stop_watcher
     if [ -n "$SLOT" ]; then
         _heavy_release "$SLOT"
         _heavy_log released "$pool" "$class" "$$" "$job" "$label" "held=$((SECONDS - ACQUIRED_S))"
@@ -128,7 +134,9 @@ _alive_of() {
 # shellcheck disable=SC2329  # invoked by the traps below
 _on_signal() {
     local sig="$1" signo="$2" i=0 pids live
-    trap - INT TERM HUP
+    # Ignore further signals: a second TERM while the tree is being stopped must not kill the helper
+    # before the command is gone, or the slot would be released (by a stale reclaim) under a live build.
+    trap '' INT TERM HUP
     if [ -n "$CHILD" ]; then
         # The whole tree, not just the child: a gate runs `bash -c "<run>"`, and the build is its
         # descendant. The slot is released only once none of them is left running.
@@ -174,6 +182,20 @@ trap '_on_signal INT 2' INT
 trap '_on_signal TERM 15' TERM
 trap '_on_signal HUP 1' HUP
 
+# Parent watch. If whoever started us dies (a Bash tool call that timed out and was killed, a gate watchdog's
+# kill -9 of its subshell), we are reparented and would otherwise go on waiting for a slot, or keep running
+# the build, with nobody to read the result. The watcher HUPs this helper, which takes the ordinary signal
+# path (stop the command's whole tree, release the slot, exit 129).
+_parent0="$PPID"
+(
+    while :; do
+        sleep "${MOTHER_HEAVY_PARENT_POLL_S:-2}"
+        kill -0 $$ 2>/dev/null || exit 0
+        [ "$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ')" = "$_parent0" ] || { kill -HUP $$ 2>/dev/null; exit 0; }
+    done
+) >/dev/null 2>&1 </dev/null 3>&- &
+WATCHER=$!
+
 # Create only the slot tree, never the runner dir above it (no Mother state dir = nothing to share).
 _runner_dir="${_HEAVY_ROOT_DIR%/*}"
 [ -d "$_runner_dir" ] || _fail_open "no Mother state dir at $_runner_dir" "$@"
@@ -191,6 +213,8 @@ while :; do
     _heavy_scan "$pool" "$limit"
     [ -n "$HS_UNUSABLE" ] && _fail_open "$HS_UNUSABLE" "$@"
     free=$((limit - HS_LIVE))
+    # Our ticket vanished (swept by a prune): take a new place in the queue.
+    [ -z "$TICKET" ] || [ -f "$TICKET" ] || TICKET=""
     tickets=""; [ -d "$pdir/waiters" ] && tickets=$(_heavy_tickets "$pool")
     # Our 0-based place in the queue (no ticket yet: behind every live ticket).
     pos=0
@@ -216,7 +240,7 @@ while :; do
     if [ -z "$TICKET" ]; then
         mkdir -p "$pdir/waiters" 2>/dev/null
         TICKET="$pdir/waiters/$(printf '%010d' "$now")-$$"
-        printf '%s' "${owner_pre}${now}${owner_post}" >"$TICKET" 2>/dev/null || { TICKET=""; _fail_open "cannot create a waiter ticket" "$@"; }
+        printf '%s' "${owner_pre}${now}${owner_post}" >"$TICKET" 2>/dev/null || { _cleanup_ticket; _fail_open "cannot create a waiter ticket" "$@"; }
         continue  # re-read our queue position before deciding to wait
     fi
     if [ "$said_wait" -eq 0 ]; then

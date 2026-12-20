@@ -322,7 +322,7 @@ _heavy_scan_one() {
 # new limit holds) and HS_HOLDERS (one "epoch<TAB>who" line per slot, for the wait messages).
 # HS_UNUSABLE is set (non-empty) when a stale slot cannot be removed.
 _heavy_scan() {
-    local pool="$1" limit="$2" pdir slot i who
+    local pool="$1" limit="$2" pdir slot i who rc
     _heavy_root
     pdir="$_HEAVY_ROOT_DIR/$pool"
     # shellcheck disable=SC2034  # HS_UNUSABLE is read by the helper
@@ -342,9 +342,18 @@ _heavy_scan() {
         i="${slot##*slot-}"
         case "$i" in ''|*[!0-9]*) continue ;; esac
         if [ "$i" -gt "$limit" ]; then
-            # Above the limit: only a dead/reused owner is reclaimed; anything else keeps counting.
-            if _heavy_is_stale "$(_heavy_read "$slot/owner")"; then
+            # Above the limit: a dead/reused owner is reclaimed, and so is an ownerless dir once it has
+            # been ownerless for the grace period (same rule as within the limit; a SIGKILL between
+            # _heavy_rmslot's two removals would otherwise leave the pool full forever). A live owner
+            # keeps counting.
+            rc=0; _heavy_is_stale "$(_heavy_read "$slot/owner")" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+                _heavy_ownerless_clear "$pool" "$i"
                 _heavy_reclaim "$pool" "$slot" "$HS_WHY" && continue
+            elif [ "$rc" -eq 2 ]; then
+                _heavy_ownerless_due "$pool" "$i" && { _heavy_reclaim "$pool" "$slot" ownerless && { _heavy_ownerless_clear "$pool" "$i"; continue; }; }
+            else
+                _heavy_ownerless_clear "$pool" "$i"
             fi
             [ -d "$slot" ] && HS_LIVE=$((HS_LIVE + 1))
         fi
@@ -430,7 +439,7 @@ _heavy_release() {
 
 # _heavy_tickets <pool> — prune stale tickets (dead or reused pid), print the live ones in serving order.
 _heavy_tickets() {
-    local wdir t name pid line
+    local wdir t name pid line rc
     _heavy_root
     wdir="$_HEAVY_ROOT_DIR/$1/waiters"
     [ -d "$wdir" ] || return 0
@@ -445,7 +454,10 @@ _heavy_tickets() {
             continue
         fi
         line=$(_heavy_read "$t")
-        if _heavy_is_stale "$line"; then
+        rc=0; _heavy_is_stale "$line" || rc=$?
+        # Stale owner, or a malformed/empty ticket that has sat past the grace period (a writer that
+        # died mid-write would otherwise block the queue for as long as its pid lives or is reused).
+        if [ "$rc" -eq 0 ] || { [ "$rc" -eq 2 ] && _heavy_ownerless_old "$t"; }; then
             rm -f "$t"
             continue
         fi
@@ -470,7 +482,15 @@ mother_heavy_prune() {
                 # other files, which no reclaim can remove; say so rather than "nothing stale".
                 local extra=""
                 extra=$(cd "$slot" 2>/dev/null && for f in * .[!.]*; do [ -e "$f" ] && [ "$f" != owner ] && printf '%s ' "$f"; done)
-                [ -n "$extra" ] && echo "could not remove stale slot $pool/${slot##*/} (no owner): it holds other files: ${extra% }; remove them by hand"
+                if [ -n "$extra" ]; then
+                    echo "could not remove stale slot $pool/${slot##*/} (no owner): it holds other files: ${extra% }; remove them by hand"
+                elif _heavy_ownerless_old "$slot"; then
+                    rrc=0; _heavy_reclaim "$pool" "$slot" ownerless || rrc=$?
+                    case "$rrc" in
+                        0) echo "removed stale slot $pool/${slot##*/} (no owner)"; n=$((n + 1)) ;;
+                        2) echo "could not remove stale slot $pool/${slot##*/} (no owner): $HS_REASON" ;;
+                    esac
+                fi
                 continue
             fi
             [ "$rrc" -eq 0 ] || continue
@@ -486,14 +506,26 @@ mother_heavy_prune() {
             [ -f "$t" ] || continue
             name="${t##*/}"; pid="${name#*-}"
             line=$(_heavy_read "$t")
+            rrc=0; _heavy_is_stale "$line" || rrc=$?
             if { case "$pid" in ''|*[!0-9]*) false ;; *) ! _heavy_pid_alive "$pid" ;; esac; } \
-                || _heavy_is_stale "$line"; then
+                || [ "$rrc" -eq 0 ] || { [ "$rrc" -eq 2 ] && _heavy_ownerless_old "$t"; }; then
                 rm -f "$t" && { echo "removed stale ticket $pool/waiters/$name"; n=$((n + 1)); }
             fi
         done
     done
     [ "$n" -gt 0 ] || echo "nothing stale"
     return 0
+}
+
+# _heavy_ownerless_old <slot-dir> — 0 when the dir's mtime is at least the ownerless grace period ago (by
+# the file clock, so a one-shot caller like prune/doctor needs no memory of earlier sightings).
+_heavy_ownerless_old() {
+    local m grace
+    # GNU stat first: on GNU `stat -f` is filesystem status and prints junk.
+    m=$(stat -c %Y "$1" 2>/dev/null) || m=$(stat -f %m "$1" 2>/dev/null) || m=0
+    case "$m" in ''|*[!0-9]*) m=0 ;; esac
+    grace=$(_heavy_int "${MOTHER_HEAVY_OWNERLESS_GRACE_S:-}" 5)
+    [ "$m" -gt 0 ] && [ $(( $(date +%s) - m )) -ge "$grace" ]
 }
 
 # _heavy_rows <now> — one TSV row per holder (H) and waiter (W) of every pool. Pure read.
@@ -512,7 +544,9 @@ _heavy_rows() {
                 printf 'H\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pool" "${slot##*slot-}" "$HO_PID" "$HO_CLASS" \
                     "$HO_JOB" "$HO_LABEL" "$((now - HO_EPOCH))" "$stale"
             else
-                printf 'H\t%s\t%s\t-\t-\t-\t(being created)\t0\tfalse\n' "$pool" "${slot##*slot-}"
+                stale=false
+                _heavy_ownerless_old "$slot" && stale=true
+                printf 'H\t%s\t%s\t-\t-\t-\t(being created)\t0\t%s\n' "$pool" "${slot##*slot-}" "$stale"
             fi
         done
         for t in "$root/$pool"/waiters/*; do

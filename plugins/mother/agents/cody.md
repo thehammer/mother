@@ -87,6 +87,11 @@ machine: `mother heavy xcode -- xcodebuild ...`, `mother heavy swift -- swift te
 `waiting for heavy slot`, wait; do not kill other holders. Exit 75 means the
 slot wait timed out and the command did not run.
 
+The Bash tool has its own timeout, and a long wait plus the build can outlast it. Pass
+`--timeout <secs>` shorter than the tool call's timeout (a clean exit 75, and you can retry),
+or run the whole thing with `run_in_background`. If the call is killed anyway, the helper notices
+its parent is gone within a couple of seconds, stops the command and frees the slot.
+
 ### Filesystem discipline
 - **Never walk `~` or `/Users/<name>`.** On macOS, recursive operations
   (`find ~ ...`, `ls -R ~`, `grep -r ~`, `rg ~`, etc.) cross into
