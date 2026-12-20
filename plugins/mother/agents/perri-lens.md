@@ -26,6 +26,14 @@ through that lens and nothing else.
 - **No guessing.** If you cannot confirm a concern from the code, leave it out
   or mark it `advisory` and say what you could not verify.
 - **Be brief.** No preamble, no praise, no summary of the diff.
+- **Heavy local commands go through the turnstile.** If you must run one
+  (`xcodebuild`, `swift test`/`swift build`, big `cargo` builds, archives),
+  wrap it: `mother heavy xcode -- xcodebuild ...`, `mother heavy swift -- swift test`,
+  `mother heavy rust -- cargo test`, `mother heavy heavy -- <cmd>`. If it prints
+  `waiting for heavy slot`, wait; do not kill other holders. Exit 75 means the
+  slot wait timed out and the command did not run.
+  Pass `--timeout <secs>` shorter than your Bash tool timeout, or use `run_in_background`;
+  a killed call makes the helper stop its command and free the slot within a couple of seconds.
 
 ## Evidence
 
