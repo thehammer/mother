@@ -489,6 +489,7 @@ mother_heavy_prune() {
                     case "$rrc" in
                         0) echo "removed stale slot $pool/${slot##*/} (no owner)"; n=$((n + 1)) ;;
                         2) echo "could not remove stale slot $pool/${slot##*/} (no owner): $HS_REASON" ;;
+                        *) echo "left slot $pool/${slot##*/} (no owner): the reclaim lock is busy; try again" ;;
                     esac
                 fi
                 continue

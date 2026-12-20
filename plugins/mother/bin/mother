@@ -5698,7 +5698,7 @@ cmd_doctor() {
         (mother_config_load; mother_heavy_slots_text --full)
         hs_json=$(mother_config_load; mother_heavy_slots_json 2>/dev/null) || hs_json=""
         printf '%s' "$hs_json" | jq -r '.pools | to_entries[] | .key as $p
-            | (.value.holders[] | select(.stale) | "  stale: \($p) slot \(.slot) (pid \(.pid // "-") gone or reused); fix: mother heavy prune"),
+            | (.value.holders[] | select(.stale) | "  stale: \($p) slot \(.slot) (\(if (.pid // "") != "" then "pid \(.pid) gone or reused" else "no owner" end)); fix: mother heavy prune"),
               (.value.waiters[] | select(.stale) | "  stale: \($p) waiter pid \(.pid // "-") (gone); fix: mother heavy prune")' 2>/dev/null
     fi
 

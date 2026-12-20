@@ -894,6 +894,26 @@ SH
     [ ! -d "$SLOTS/rust/slot-1" ]   # released, not left for a stale reclaim
 }
 
+@test "a ps that returns nothing does not make the parent watcher kill the command" {
+    export MOTHER_HEAVY_RUST_LIMIT=1 MOTHER_HEAVY_PARENT_POLL_S=0.2
+    printf '#!/bin/sh\nexit 1\n' > "$_MOCK_BIN/ps"; chmod +x "$_MOCK_BIN/ps"
+    run mother-heavy-slot rust -- sh -c 'sleep 2; echo finished'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *finished* ]]
+}
+
+@test "MOTHER_HEAVY_PARENT_POLL_S of 0 or junk falls back instead of spinning" {
+    export MOTHER_HEAVY_RUST_LIMIT=1
+    printf '#!/bin/sh\necho x >> "%s/ps.calls"\nexit 1\n' "$MOTHER_ROOT" > "$_MOCK_BIN/ps"; chmod +x "$_MOCK_BIN/ps"
+    for v in 0 abc; do
+        rm -f "$MOTHER_ROOT/ps.calls"
+        MOTHER_HEAVY_PARENT_POLL_S=$v run mother-heavy-slot rust -- sleep 1
+        [ "$status" -eq 0 ]
+        # default poll is 2 s: a 1 s command sees no watcher pass; a spinning loop would call ps many times
+        [ "$(wc -l < "$MOTHER_ROOT/ps.calls" 2>/dev/null || echo 0)" -le 2 ]
+    done
+}
+
 @test "a waiting helper whose parent is killed gives up its ticket and exits" {
     export MOTHER_HEAVY_RUST_LIMIT=1 MOTHER_HEAVY_PARENT_POLL_S=0.5
     _hold_slot rust

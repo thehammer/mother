@@ -87,10 +87,14 @@ In `mother_gates_run`, a **local** check (`where: any`) whose `run` text matches
   (space-separated, empty by default) adds `make <target>` as `heavy`. Don't list remote offload targets
   such as `ci-remote`: they run in a remote sandbox and need no local slot.
 - Opt out: `MOTHER_HEAVY_GATES=0`.
-- Wait bound: `MOTHER_HEAVY_GATE_MAX_WAIT_S` if set, else half the check's `timeout_s` (so the command
-  keeps at least half its budget). It is capped at `MOTHER_HEAVY_MAX_WAIT_S` and kept below the check's
-  timeout. **Slot waiting counts against the check's watchdog (`timeout_s`) and against the job's total
-  gate budget** (`budget_minutes`, enforced in `mother-run-job`); neither changes.
+- Wait bound: `MOTHER_HEAVY_GATE_MAX_WAIT_S` if set, else half the check's `timeout_s`. It is capped at
+  `MOTHER_HEAVY_MAX_WAIT_S` and kept below the check's timeout. The check's watchdog is `timeout_s` **plus**
+  the wait bound, so waiting for a slot never takes time from the command: it always gets its full
+  `timeout_s`. The slot wait still counts against the job's total gate budget (`budget_minutes`, enforced in
+  `mother-run-job`).
+- Side effect: a heavy gate that did NOT wait also gets up to `timeout_s + wait` (default 1.5x, up to about
+  1.9x) before it is killed. A truly hung uncontended gate is therefore reported later, or ends as
+  `incomplete` (`gates_timeout`) against the total gate budget instead of `failed`.
 - A slot wait that times out records the check as `unavailable` with `unavailable_reason:
   heavy_slot_timeout`, so the gate run is `incomplete`, **not failed**. Waiting is not a code failure, and
   a `failed` result would send the worker off to "fix" code that is fine.

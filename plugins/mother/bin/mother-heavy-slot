@@ -187,11 +187,34 @@ trap '_on_signal HUP 1' HUP
 # the build, with nobody to read the result. The watcher HUPs this helper, which takes the ordinary signal
 # path (stop the command's whole tree, release the slot, exit 129).
 _parent0="$PPID"
+ppoll="${MOTHER_HEAVY_PARENT_POLL_S:-2}"
+case "$ppoll" in
+    ''|.|*[!0-9.]*|*.*.*) ppoll=2 ;;  # not a number
+    *[1-9]*) ;;
+    *) ppoll=2 ;;                     # 0 or 0.0 would busy-loop
+esac
+# _ppid_of <pid> — the parent pid, or nothing when it cannot be read (no /proc entry and no usable `ps`, a
+# failed fork). Callers must treat empty as "unknown", never as "changed".
+_ppid_of() {
+    local st
+    if [ -r "/proc/$1/stat" ]; then
+        st=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+        st="${st##*) }"          # drop "pid (comm) "; comm may hold spaces or parens
+        set -- $st               # state ppid ...
+        printf '%s' "${2:-}"
+    else
+        ps -o ppid= -p "$1" 2>/dev/null | tr -d ' '
+    fi
+}
 (
     while :; do
-        sleep "${MOTHER_HEAVY_PARENT_POLL_S:-2}"
+        sleep "$ppoll"
         kill -0 $$ 2>/dev/null || exit 0
-        [ "$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ')" = "$_parent0" ] || { kill -HUP $$ 2>/dev/null; exit 0; }
+        _now=$(_ppid_of $$)
+        if [ -n "$_now" ] && [ "$_now" != "$_parent0" ]; then
+            kill -HUP $$ 2>/dev/null
+            exit 0
+        fi
     done
 ) >/dev/null 2>&1 </dev/null 3>&- &
 WATCHER=$!
