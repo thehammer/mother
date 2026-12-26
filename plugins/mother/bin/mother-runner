@@ -2761,7 +2761,7 @@ _adherence_surface_detail() {
     notes=$(jq -r '.adherence_notes // ""' "$(_job_path "$id")" 2>/dev/null)
     jq -nc --arg reason "$reason" --arg status "$status" --arg notes "$notes" \
         '{reason: $reason, adherence_status: $status,
-          summary: ($notes | gsub("[\\u0000-\\u001f\\u007f-\\u009f]+"; " ") | .[0:200])}'
+          summary: ($notes | gsub("[\u0000-\u001f\u007f-\u009f]+"; " ") | .[0:200])}'
 }
 
 # _drop_rework_if_pr_done <id> — a queued adherence rework (state ready,
@@ -2770,7 +2770,7 @@ _adherence_surface_detail() {
 # Moves the job to `succeeded` (the review's work is over), clears the rework
 # markers, and emits adherence_rework_dropped {reason, pr_url, verdict, notes}
 # with verdict/notes copied from the last adherence_reviewed event. Returns 0
-# when the job was dropped, 1 otherwise (open PR, not a rework, no pr_url, or
+# when the job was dropped, 2 when it changed state under us, 1 otherwise (open PR, not a rework, no pr_url, or
 # gh missing/failing: fail open, dispatch proceeds as before).
 _drop_rework_if_pr_done() {
     local id="$1" f pr_url pr_state reason
@@ -2802,7 +2802,7 @@ _drop_rework_if_pr_done() {
         --arg now "$(_iso_now)" || return 1
     # The conditional update is a no-op if the job moved meanwhile: emit nothing then.
     [ "$(jq -r '.adherence_status // ""' "$f" 2>/dev/null)" = "rework_dropped" ] \
-        && [ "$(jq -r '.state // ""' "$f" 2>/dev/null)" = "succeeded" ] || return 1
+        && [ "$(jq -r '.state // ""' "$f" 2>/dev/null)" = "succeeded" ] || return 2
     _append_event "$id" "adherence_rework_dropped" \
         "$(jq -nc --arg reason "$reason" --arg pr_url "$pr_url" --arg verdict "$verdict" --arg notes "$notes" \
             '{reason: $reason, pr_url: $pr_url, verdict: $verdict, notes: $notes}')"
@@ -3591,7 +3591,9 @@ _dispatch_ready_jobs() {
         fi
         # A queued adherence rework whose PR was merged/closed meanwhile is dropped,
         # never dispatched onto a dead branch (fails open when gh is unavailable).
-        if _drop_rework_if_pr_done "$next"; then
+        # rc 0 = dropped, 2 = the job moved under us (not ours to start this pass), 1 = dispatch it.
+        _drop_rwk_rc=0; _drop_rework_if_pr_done "$next" || _drop_rwk_rc=$?
+        if [ "$_drop_rwk_rc" -ne 1 ]; then
             _DISPATCH_SKIP="$_DISPATCH_SKIP $next"
             continue
         fi

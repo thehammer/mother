@@ -127,3 +127,16 @@ $long"
     run jq -sr '[.[] | select(.kind == "ready")] | last | .detail | "\(.reason)|\(.adherence_status)|\(.summary | length)"' "$EVENTS_DIR/rw-surf.jsonl"
     [ "$output" = "adherence_rework|failed_first|200" ]
 }
+
+@test "failed review summary strips control characters but keeps the text" {
+    make_job rw-esc succeeded ".pr_url = \"$_URL\" | .adherence_attempts = 0 | .adherence_status = null | .adherence_pending = null | .suggested_config = {\"cody\":{\"model\":\"sonnet\",\"effort\":\"medium\",\"rationale\":\"t\"},\"redd\":{\"model\":\"sonnet\",\"effort\":\"medium\",\"rationale\":\"t\"},\"marty\":{\"model\":\"sonnet\",\"effort\":\"medium\",\"rationale\":\"t\"},\"perri\":{\"model\":\"sonnet\",\"effort\":\"medium\",\"rationale\":\"t\"}}"
+    printf '# Plan\n\n## Target\n- **Repo:** t\n' > "$EVENTS_DIR/rw-esc-plan.md"
+    jq --arg p "$EVENTS_DIR/rw-esc-plan.md" '.plan_path = $p' "$JOBS_DIR/rw-esc.json" > "$MOTHER_ROOT/t" && mv "$MOTHER_ROOT/t" "$JOBS_DIR/rw-esc.json"
+    export MOCK_CLAUDE_STDOUT=$'ADHERENCE: fail\nNOTES:\nbad \e[31mred\e[0m line\nsecond line'
+    run mother-runner --adherence-tick 3>&-
+    run jq -sr '[.[] | select(.kind == "ready")] | last | .detail.summary' "$EVENTS_DIR/rw-esc.jsonl"
+    [[ "$output" == *"red"* ]]
+    [[ "$output" == *"second line"* ]]
+    [[ "$output" != *$'\e'* ]]
+    [[ "$output" != *$'\n'* ]]
+}
