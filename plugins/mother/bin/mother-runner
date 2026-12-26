@@ -2752,6 +2752,81 @@ _gh_pr_field() {
     printf '%s' "$val"
 }
 
+# _adherence_surface_detail <id> <status> — event detail that lets a client tell
+# "succeeded" from "succeeded, but adherence failed": reason, status and a
+# one-line summary (<= 200 chars) of the review notes.
+_adherence_surface_detail() {
+    local id="$1" status="$2" notes reason="adherence_rework"
+    [ "$status" = "blocked_for_human" ] && reason="adherence_blocked"
+    notes=$(jq -r '.adherence_notes // ""' "$(_job_path "$id")" 2>/dev/null)
+    jq -nc --arg reason "$reason" --arg status "$status" --arg notes "$notes" \
+        '{reason: $reason, adherence_status: $status,
+          summary: ($notes | gsub("[\\n\\r\\t]+"; " ") | .[0:200])}'
+}
+
+# _drop_rework_if_pr_done <id> — a queued adherence rework (state ready,
+# activity cody_rework) is moot once its PR is MERGED or CLOSED: the branch is
+# dead, so a rework run would push to nothing or open a stale duplicate PR.
+# Moves the job to `succeeded` (the review's work is over), clears the rework
+# markers, and emits adherence_rework_dropped {reason, pr_url, verdict, notes}
+# with verdict/notes copied from the last adherence_reviewed event. Returns 0
+# when the job was dropped, 1 otherwise (open PR, not a rework, no pr_url, or
+# gh missing/failing: fail open, dispatch proceeds as before).
+_drop_rework_if_pr_done() {
+    local id="$1" f pr_url pr_state reason
+    f=$(_job_path "$id")
+    [ -f "$f" ] || return 1
+    [ "$(jq -r '.state // ""' "$f" 2>/dev/null)" = "ready" ] || return 1
+    [ "$(jq -r '.activity // ""' "$f" 2>/dev/null)" = "cody_rework" ] || return 1
+    pr_url=$(jq -r '.pr_url // empty' "$f" 2>/dev/null)
+    [ -n "$pr_url" ] || return 1
+    command -v gh >/dev/null 2>&1 || return 1
+    pr_state=$(_gh_pr_field "$pr_url" state)
+    case "$pr_state" in
+        MERGED) reason="pr_merged" ;;
+        CLOSED) reason="pr_closed" ;;
+        *) return 1 ;;
+    esac
+    local last verdict notes
+    last=$(tail -n 400 "$(_events_path "$id")" 2>/dev/null \
+        | jq -cs '[.[] | select(.kind == "adherence_reviewed")] | last | .detail // {}' 2>/dev/null) || last="{}"
+    [ -n "$last" ] || last="{}"
+    verdict=$(printf '%s' "$last" | jq -r '.verdict // "fail"' 2>/dev/null) || verdict="fail"
+    notes=$(printf '%s' "$last" | jq -r '.notes // empty' 2>/dev/null) || notes=""
+    [ -n "$notes" ] || notes=$(jq -r '.adherence_notes // ""' "$f" 2>/dev/null)
+    _job_update "$id" \
+        'if .state != "ready" or .activity != "cody_rework" then . else
+         .state = "succeeded" | .activity = null | .adherence_pending = false
+         | .adherence_status = "rework_dropped" | .pending_answer = null
+         | .finished_at = (.finished_at // $now) end' \
+        --arg now "$(_iso_now)" || return 1
+    _append_event "$id" "adherence_rework_dropped" \
+        "$(jq -nc --arg reason "$reason" --arg pr_url "$pr_url" --arg verdict "$verdict" --arg notes "$notes" \
+            '{reason: $reason, pr_url: $pr_url, verdict: $verdict, notes: $notes}')"
+    _append_event "$id" "succeeded" \
+        "$(jq -nc --arg reason "adherence_rework_dropped:$reason" '{reason: $reason}')"
+    _log "adherence: $id: queued rework dropped — PR is ${pr_state} ($pr_url)"
+    return 0
+}
+
+# Merge-time sweep: drop every queued rework whose PR has since been merged or
+# closed, without waiting for dispatch to reach it (a rework can sit in `ready`
+# behind concurrency for a long time). Rate-limited by MOTHER_REWORK_SWEEP_INTERVAL.
+_REWORK_SWEEP_LAST=0
+_sweep_stale_reworks() {
+    local now f id
+    now=$(date +%s)
+    [ $(( now - _REWORK_SWEEP_LAST )) -ge "${MOTHER_REWORK_SWEEP_INTERVAL:-60}" ] || return 0
+    _REWORK_SWEEP_LAST=$now
+    for f in "$JOBS_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        jq -e '.state == "ready" and .activity == "cody_rework"' "$f" >/dev/null 2>&1 || continue
+        id=$(jq -r '.id' "$f")
+        _drop_rework_if_pr_done "$id" || true
+    done
+    return 0
+}
+
 # _adherence_wave_owned <job-file> — true while the job's review wave is
 # running, or after its findings were overridden by the operator. A wave that
 # shipped needs no exception: it passed adherence on the head it presented,
@@ -2779,7 +2854,7 @@ _run_adherence_pending() {
         adherence_status=$(jq -r '.adherence_status // empty' "$f" 2>/dev/null)
         # Skip if already reviewed or blocked.
         case "$adherence_status" in
-            passed|blocked_for_human) continue ;;
+            passed|blocked_for_human|rework_dropped) continue ;;
         esac
         # A job the loop guard capped stays out until the operator acts
         # (retry/escalate/reconcile clear the flag); otherwise it would be
@@ -2959,7 +3034,7 @@ _run_adherence_pending() {
                            && [ "$(jq -r '.activity // ""' "$JOBS_DIR/$id.json" 2>/dev/null)" = "cody_rework" ]; then
                             _append_event "$id" "adherence_rework_kicked" \
                                 "$(jq -nc --arg id "$id" '{id: $id, note: "adherence failed first attempt; re-queued with activity=cody_rework"}')"
-                            _append_event "$id" "ready" "$(jq -nc '{reason: "adherence_rework"}')"
+                            _append_event "$id" "ready" "$(_adherence_surface_detail "$id" failed_first)"
                             _log "adherence failed for $id (first attempt) — re-queued (activity=cody_rework)"
                             break
                         fi
@@ -2983,12 +3058,12 @@ _run_adherence_pending() {
                         # `adherence_*` event as activity: clients that follow the event stream
                         # (the Nostromo Mother panel) would keep showing the job as SUCCEEDED while
                         # `mother list` says ready [cody_rework]. Emit the state event too.
-                        _append_event "$id" "ready" \
-                            "$(jq -nc '{reason: "adherence_rework"}')"
+                        _append_event "$id" "ready" "$(_adherence_surface_detail "$id" failed_first)"
                         _log "adherence failed for $id (first attempt) — re-queuing (activity=cody_rework)"
                         ;;
                     blocked_for_human)
                         # cmd_adherence_review already transitioned to awaiting+adherence_blocked.
+                        _append_event "$id" "awaiting" "$(_adherence_surface_detail "$id" blocked_for_human)"
                         _log "adherence failed for $id (second attempt) — job is now awaiting (adherence_blocked)"
                         ;;
                 esac
@@ -3511,6 +3586,12 @@ _dispatch_ready_jobs() {
             _disk_recheck_idle
             break
         fi
+        # A queued adherence rework whose PR was merged/closed meanwhile is dropped,
+        # never dispatched onto a dead branch (fails open when gh is unavailable).
+        if _drop_rework_if_pr_done "$next"; then
+            _DISPATCH_SKIP="$_DISPATCH_SKIP $next"
+            continue
+        fi
         # A job whose previous supervisor is still alive is skipped for this pass,
         # not allowed to hold back every other ready job behind it.
         if _supervisor_alive_for_job "$next"; then
@@ -3563,6 +3644,7 @@ _loop() {
         _loop_phase pipeline_job
         [ "${MOTHER_PIPELINE_ENABLED:-1}" = "1" ] && _run_pipeline_job
 
+        _loop_phase rework_sweep;     _sweep_stale_reworks
         _loop_phase dispatch;         _dispatch_ready_jobs
         _loop_phase limiter;          _maybe_limiter_tick
         _loop_phase holds;            _sync_limiter_holds
@@ -3761,6 +3843,13 @@ case "${1:-}" in
         # MOTHER_BACKUP_INTERVAL / the $RUNNER_DIR/last-backup.ts marker.
         # Usage: mother-runner --backup-tick
         _maybe_backup
+        exit 0
+        ;;
+    --rework-sweep-tick)
+        # Test entry point: run one merge-time rework sweep (interval gate bypassed) and exit.
+        # Usage: mother-runner --rework-sweep-tick
+        _REWORK_SWEEP_LAST=0
+        _sweep_stale_reworks
         exit 0
         ;;
     --adherence-tick)
