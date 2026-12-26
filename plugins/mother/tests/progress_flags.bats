@@ -6,7 +6,10 @@
 #   mother-usage progress-tick raises/clears observer-owned flags in
 #   $MOTHER_ROOT/progress/<id>.json `.flags[]` = [{reason, since, detail}]
 #     progress_stalled  pct has not increased for longer than max(600s, stage p90 active
-#                       duration [repo calibration, else fleet]); detail {stage, stuck_s}
+#                       duration [repo calibration, else fleet]) AND the worker shows no
+#                       sign of life (log silent, one hung tool call, quiet backstop; a
+#                       fresh commit on the branch is life); detail {stage, stuck_s[, why, idle_s]}.
+#                       No log at all: the percent rule alone.
 #     burn_ahead        max_cost_usd set, cost_frac >= 0.5 and cost_frac >= 2 * pct/100;
 #                       detail {cost_frac, progress_frac}
 #   Raise emits `attention_raised {reason}`, clear emits `attention_cleared {reason}`,
@@ -482,7 +485,24 @@ logline() {  # <id> <offset> <json-fields>   append one stream-json line written
     mkdir -p "$MOTHER_ROOT/logs"
     jq -nc --arg w "$(iso_at "$2")" --argjson f "$3" '$f + {written_at: $w}' >> "$MOTHER_ROOT/logs/$1.log"
 }
-hb() { logline "$1" "$2" "{\"type\":\"tool_progress\",\"heartbeat\":true,\"tool_use_id\":\"${4:-t1}\",\"elapsed_time_seconds\":$3}"; }
+# Real shape: tool_use_id changes on every heartbeat, parent_tool_use_id is the stable call id.
+HB_N=0
+hb() {  # <id> <offset> <elapsed> [parent-call]
+    local p="${4:-toolu_t1}"; HB_N=$((HB_N + 1))
+    logline "$1" "$2" "{\"type\":\"tool_progress\",\"heartbeat\":true,\"tool_use_id\":\"$p-heartbeat-$HB_N\",\"parent_tool_use_id\":\"$p\",\"tool_name\":\"Bash\",\"elapsed_time_seconds\":$3}"
+}
+hookhb() {  # hook heartbeat: id is hook-<Name>-<parent>-heartbeat-N
+    local p="${4:-toolu_t1}"; HB_N=$((HB_N + 1))
+    logline "$1" "$2" "{\"type\":\"tool_progress\",\"heartbeat\":true,\"tool_use_id\":\"hook-PostToolUse-$p-heartbeat-$HB_N\",\"parent_tool_use_id\":\"$p\",\"tool_name\":\"PostToolUse\",\"elapsed_time_seconds\":$3}"
+}
+mu_py() {  # run python3 with the mother-usage module as `m`; stdin is the script
+    python3 - "$BATS_TEST_DIRNAME/../bin/mother-usage" "$@" <<PY
+import sys, importlib.machinery, importlib.util
+ld = importlib.machinery.SourceFileLoader("mu", sys.argv[1]); spec = importlib.util.spec_from_loader("mu", ld)
+m = importlib.util.module_from_spec(spec); ld.exec_module(m)
+$(cat)
+PY
+}
 real() { logline "$1" "$2" '{"type":"assistant"}'; }
 why() { pj "$1" '.flags[] | select(.reason == "progress_stalled") | .detail.why // "none"'; }
 
@@ -526,7 +546,7 @@ why() { pj "$1" '.flags[] | select(.reason == "progress_stalled") | .detail.why 
 
 @test "liveness: heartbeats from different tool calls past the backstop are quiet_backstop" {
     cal_p90 300; plateau_job l6
-    real l6 100; hb l6 7000 10 a; hb l6 7010 10 b
+    real l6 100; hb l6 7000 10 toolu_a; hb l6 7010 10 toolu_b
     tick_ok 7300
     [ "$(why l6)" = "quiet_backstop" ]
 }
@@ -545,11 +565,187 @@ why() { pj "$1" '.flags[] | select(.reason == "progress_stalled") | .detail.why 
     [ "$(why l8)" = "none" ]
 }
 
-@test "liveness: an unreadable log never crashes the tick" {
+@test "liveness: an unreadable log (OSError on read) never crashes the tick and falls back to the percent rule" {
     cal_p90 300; plateau_job l9
-    mkdir -p "$MOTHER_ROOT/logs/l9.log"      # a directory where the log should be
+    real l9 100
+    run mu_py "$MOTHER_ROOT/logs/l9.log" <<'PYX'
+import os
+path = sys.argv[2]
+real_open = open
+def boom(p, *a, **k):
+    if str(p) == path:
+        raise PermissionError(13, "denied")
+    return real_open(p, *a, **k)
+import builtins
+builtins.open = boom
+print(m._log_liveness(path, 1e12))
+print(m.worker_liveness(os.path.dirname(os.path.dirname(path)), {"id": "l9"}, 1e12))
+PYX
+    [ "$status" -eq 0 ]
+    [ "$output" = "$(printf 'None\nNone')" ]
+    if [ "$(id -u)" != 0 ]; then
+        chmod 000 "$MOTHER_ROOT/logs/l9.log"
+        tick_ok 1180
+        chmod 600 "$MOTHER_ROOT/logs/l9.log"
+        [ "$(flag_count l9 progress_stalled)" = "1" ]
+        [ "$(why l9)" = "none" ]
+    fi
+}
+
+@test "liveness: a directory where the log should be falls back to the percent rule" {
+    cal_p90 300; plateau_job l9d
+    mkdir -p "$MOTHER_ROOT/logs/l9d.log"
     tick_ok 1180
-    [ "$(flag_count l9 progress_stalled)" = "1" ]
+    [ "$(flag_count l9d progress_stalled)" = "1" ]
+}
+
+@test "liveness: heartbeat ids that change every beat still make one hung tool call (real shape)" {
+    cal_p90 300; plateau_job l13
+    real l13 100; hb l13 5900 5800 toolu_x; hb l13 5930 5830 toolu_x; hb l13 6000 5900 toolu_x
+    tick_ok 6040
+    [ "$(why l13)" = "hung_tool" ]
+}
+
+@test "liveness: hook heartbeats of one parent call past the cap are hung_tool" {
+    cal_p90 300; plateau_job l14
+    real l14 100; hookhb l14 5900 5800 toolu_h; hookhb l14 6000 5900 toolu_h
+    tick_ok 6040
+    [ "$(why l14)" = "hung_tool" ]
+}
+
+@test "liveness: heartbeats of two different parent calls are not hung_tool" {
+    cal_p90 300; plateau_job l15
+    real l15 100; hb l15 7000 5800 toolu_a; hb l15 7010 5900 toolu_b
+    tick_ok 7300
+    [ "$(flag_count l15 progress_stalled)" = "1" ]
+    [ "$(why l15)" = "quiet_backstop" ]
+}
+
+@test "liveness: heartbeat id fallback strips -heartbeat-N and hook-Name- when parent_tool_use_id is absent; neither means no call" {
+    run mu_py <<'PYX'
+f = m._heartbeat_call_id
+print(f({"tool_use_id": "toolu_A-heartbeat-3"}))
+print(f({"tool_use_id": "hook-PostToolUse-toolu_A-heartbeat-12"}))
+print(f({"parent_tool_use_id": "toolu_P", "tool_use_id": "x-heartbeat-1"}))
+print(f({}), f({"tool_use_id": ""}), f({"tool_use_id": 5}))
+PYX
+    [ "$status" -eq 0 ]
+    [ "$output" = "$(printf 'toolu_A\ntoolu_A\ntoolu_P\nNone None None')" ]
+}
+
+@test "liveness: malformed JSON lines and partial first and last lines are skipped" {
+    cal_p90 300; plateau_job l16
+    printf '%s\n' '{"type":"assistant","written_at":"2026-10-17T1' 'not json at all' > "$MOTHER_ROOT/logs/l16.log" 2>/dev/null \
+        || { mkdir -p "$MOTHER_ROOT/logs"; printf '%s\n' '{"type":"assistant","written_at":"2026-10-17T1' 'not json at all' > "$MOTHER_ROOT/logs/l16.log"; }
+    real l16 1150
+    printf '{"type":"assistant","written_at":"2026-10-1' >> "$MOTHER_ROOT/logs/l16.log"   # torn last line
+    tick_ok 1180
+    [ "$(flag_count l16 progress_stalled)" = "0" ]
+}
+
+@test "liveness: a heartbeat line with no tool_use_id never crashes and is not one call" {
+    cal_p90 300; plateau_job l17
+    real l17 100
+    logline l17 7000 '{"type":"tool_progress","heartbeat":true,"elapsed_time_seconds":5800}'
+    logline l17 7010 '{"type":"tool_progress","heartbeat":true,"elapsed_time_seconds":5900}'
+    tick_ok 7300
+    [ "$(flag_count l17 progress_stalled)" = "1" ]
+    [ "$(why l17)" = "quiet_backstop" ]
+}
+
+@test "liveness: a written_at in the future (clock skew) is not silence and raises nothing" {
+    cal_p90 300; plateau_job l18
+    real l18 100; real l18 5000
+    tick_ok 1180
+    [ "$(flag_count l18 progress_stalled)" = "0" ]
+}
+
+@test "liveness: one log line larger than the tail leaves no complete line; liveness uses mtime, so no backstop (accepted)" {
+    cal_p90 300; plateau_job l19
+    head -c 400000 /dev/zero | tr '\0' 'x' > "$MOTHER_ROOT/logs/l19.log"; echo >> "$MOTHER_ROOT/logs/l19.log"
+    # mtime is the real clock, far after T0 + 1180 only in the future: silent_s clamps to 0
+    tick_ok 1180
+    [ "$(flag_count l19 progress_stalled)" = "0" ]
+}
+
+# --- the commit-life check: local git only, refs resolved one by one --------------------
+
+mkrepo() {  # <dir> <branch>  -> a repo whose default branch has no commits on <branch> yet
+    git init -q "$1" && git -C "$1" checkout -q -b "$2"
+    git -C "$1" config user.email t@t; git -C "$1" config user.name t
+}
+commit_at() {  # <dir> <epoch>
+    GIT_AUTHOR_DATE="$2 +0000" GIT_COMMITTER_DATE="$2 +0000" git -C "$1" commit -q --allow-empty -m c
+}
+commit_age() {  # <dir> <branch> <now>
+    mu_py "$1" "$2" "$3" <<'PYX'
+print(m._branch_commit_age_s({"work_dir": sys.argv[2], "branch": sys.argv[3]}, float(sys.argv[4])))
+PYX
+}
+
+@test "commit life: a local-only branch with a fresh commit has an age (no origin ref)" {
+    mkrepo "$BATS_TEST_TMPDIR/r1" feat; commit_at "$BATS_TEST_TMPDIR/r1" $((T0 - 120))
+    run commit_age "$BATS_TEST_TMPDIR/r1" feat "$T0"
+    [ "$status" -eq 0 ]; [ "$output" = "120.0" ]
+}
+
+@test "commit life: an origin-only ref (no local branch) has an age" {
+    mkrepo "$BATS_TEST_TMPDIR/r2" main; commit_at "$BATS_TEST_TMPDIR/r2" $((T0 - 300))
+    git -C "$BATS_TEST_TMPDIR/r2" update-ref refs/remotes/origin/feat HEAD
+    run commit_age "$BATS_TEST_TMPDIR/r2" feat "$T0"
+    [ "$status" -eq 0 ]; [ "$output" = "300.0" ]
+}
+
+@test "commit life: both refs present takes the newest" {
+    mkrepo "$BATS_TEST_TMPDIR/r3" feat; commit_at "$BATS_TEST_TMPDIR/r3" $((T0 - 5000))
+    git -C "$BATS_TEST_TMPDIR/r3" update-ref refs/remotes/origin/feat HEAD
+    commit_at "$BATS_TEST_TMPDIR/r3" $((T0 - 60))
+    run commit_age "$BATS_TEST_TMPDIR/r3" feat "$T0"
+    [ "$output" = "60.0" ]
+}
+
+@test "commit life: neither ref resolves is None and never raises" {
+    mkrepo "$BATS_TEST_TMPDIR/r4" main; commit_at "$BATS_TEST_TMPDIR/r4" $((T0 - 60))
+    run commit_age "$BATS_TEST_TMPDIR/r4" feat "$T0"
+    [ "$status" -eq 0 ]; [ "$output" = "None" ]
+    run commit_age "$BATS_TEST_TMPDIR/nonexistent" feat "$T0"
+    [ "$output" = "None" ]
+}
+
+@test "commit life: a fresh local-only commit suppresses a stall that a stale one does not" {
+    cal_p90 300
+    plateau_job c1 ".work_dir = \"$BATS_TEST_TMPDIR/c1\" | .branch = \"feat\""
+    mkrepo "$BATS_TEST_TMPDIR/c1" feat
+    commit_at "$BATS_TEST_TMPDIR/c1" $((T0 + 1180 - 600))     # 10 min old: life
+    real c1 100
+    tick_ok 1180
+    [ "$(flag_count c1 progress_stalled)" = "0" ]
+
+    plateau_job c2 ".work_dir = \"$BATS_TEST_TMPDIR/c2\" | .branch = \"feat\""
+    mkrepo "$BATS_TEST_TMPDIR/c2" feat
+    commit_at "$BATS_TEST_TMPDIR/c2" $((T0 + 1500 - 4000))    # over the 30 min life window
+    real c2 100
+    tick_ok 1500
+    [ "$(flag_count c2 progress_stalled)" = "1" ]
+    [ "$(why c2)" = "silent" ]
+}
+
+@test "lazy liveness: a callable is not invoked until the percent is stuck past the threshold" {
+    run mu_py <<'PYX'
+calls = []
+def live():
+    calls.append(1)
+    return {"silent_s": 9999.0, "quiet_s": 0.0, "hb_tool_s": None, "hb_single": False}
+obj = lambda stuck: {"signals": {"elapsed_active_s": stuck, "cost": None}, "stage": "build",
+                     "pct": 40, "paused": False}
+prev = {"pct": 40, "signals": {"pct_moved_at_active_s": 0}}
+fl, _ = m._progress_flags(obj(100), prev, None, 0.0, live)
+print(len(fl), len(calls))
+fl, _ = m._progress_flags(obj(100000), prev, None, 0.0, live)
+print(len(fl), len(calls), fl[0]["detail"]["why"])
+PYX
+    [ "$status" -eq 0 ]
+    [ "$output" = "$(printf '0 0\n1 1 silent')" ]
 }
 
 @test "liveness: only the log tail is read" {

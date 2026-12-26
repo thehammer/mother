@@ -2596,17 +2596,37 @@ def _log_tail_lines(path, max_bytes=PROGRESS_LOG_TAIL_BYTES):
     return [ln for ln in lines if ln.strip()], os.path.getmtime(path)
 
 
+_HB_SUFFIX = re.compile(r"-heartbeat-\d+$")
+_HB_HOOK_PREFIX = re.compile(r"^hook-[^-]+-")
+
+
+def _heartbeat_call_id(ev):
+    """The stable id of the tool call a heartbeat belongs to, or None.
+    Real logs change tool_use_id on every heartbeat (`toolu_X-heartbeat-N`, hooks:
+    `hook-PostToolUse-toolu_X-heartbeat-N`); parent_tool_use_id is the bare `toolu_X`."""
+    pid = ev.get("parent_tool_use_id")
+    if isinstance(pid, str) and pid:
+        return pid
+    tid = ev.get("tool_use_id")
+    if not isinstance(tid, str) or not tid:
+        return None
+    return _HB_HOOK_PREFIX.sub("", _HB_SUFFIX.sub("", tid)) or None
+
+
 def _log_liveness(path, now_s):
     """Reduce the log tail to {silent_s, quiet_s, hb_tool_s, hb_single}; None when unreadable.
     quiet_s: age of the last non-heartbeat line (a lower bound when the whole tail is
     heartbeats). hb_tool_s/hb_single: the trailing run of heartbeats is one tool call
-    and how long it has been running (None otherwise)."""
+    and how long it has been running (None otherwise).
+    Accepted limit: a single line larger than PROGRESS_LOG_TAIL_BYTES leaves no complete
+    line in the tail, so liveness falls back to the file mtime and the quiet backstop
+    cannot fire."""
     try:
         lines, mtime = _log_tail_lines(path)
     except OSError:
         return None
     last_any = last_real = first = None
-    trail = []                                   # (tool_use_id, elapsed, ts) of the trailing heartbeats
+    trail = []                                   # (call id, elapsed, ts) of the trailing heartbeats
     for raw in lines:
         try:
             ev = json.loads(raw)
@@ -2621,7 +2641,7 @@ def _log_liveness(path, now_s):
         first = ts if first is None else first
         last_any = ts
         if ev.get("type") == "tool_progress" and ev.get("heartbeat"):
-            trail.append((ev.get("tool_use_id"), ev.get("elapsed_time_seconds"), ts))
+            trail.append((_heartbeat_call_id(ev), ev.get("elapsed_time_seconds"), ts))
         else:
             last_real = ts
             trail = []
@@ -2647,13 +2667,19 @@ def _branch_commit_age_s(job, now_s):
     wd, br = job.get("work_dir"), job.get("branch")
     if not wd or not br or not os.path.isdir(wd):
         return None
-    try:
-        r = subprocess.run(["git", "-C", wd, "log", "-1", "--format=%ct", br,
-                            "refs/remotes/origin/" + br, "--"], capture_output=True, text=True, timeout=5)
-        ct = [int(x) for x in r.stdout.split() if x.isdigit()]
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    return max(0.0, now_s - max(ct)) if ct else None
+    cts = []
+    for ref in (br, "refs/remotes/origin/" + br):
+        try:
+            v = subprocess.run(["git", "-C", wd, "rev-parse", "--verify", "-q", ref + "^{commit}"],
+                               capture_output=True, text=True, timeout=5)
+            if v.returncode != 0:
+                continue
+            r = subprocess.run(["git", "-C", wd, "log", "-1", "--format=%ct", v.stdout.strip(), "--"],
+                               capture_output=True, text=True, timeout=5)
+            cts += [int(x) for x in r.stdout.split() if x.isdigit()]
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+    return max(0.0, now_s - max(cts)) if cts else None
 
 
 def worker_liveness(root, job, now_s):
@@ -2693,6 +2719,11 @@ def _stall_threshold_s(stage, scope):
 def _progress_flags(obj, prev, scope, now_s, liveness=None):
     """Observe-only flags for the progress object. Pure: returns (flags, moved_at)
     where moved_at is the active-elapsed second at which pct last increased.
+    A flat percent alone is not a stall: once it is stuck past the stage threshold the
+    worker must also show no sign of life (_stall_why: silent log, one hung tool call,
+    or the quiet backstop; a fresh commit is life). `liveness` is a dict, a zero-arg
+    callable returning one (only called past the percent gate, so the log and git are
+    not read for healthy jobs), or None (no signal: the percent rule alone).
     Flags clear on their own because they are recomputed every tick."""
     sig = obj["signals"]
     elapsed = sig["elapsed_active_s"]
@@ -2709,8 +2740,9 @@ def _progress_flags(obj, prev, scope, now_s, liveness=None):
         stuck = elapsed - moved_at
         if stuck > _stall_threshold_s(obj["stage"], scope):
             detail = {"stage": obj["stage"], "stuck_s": int(stuck)}
-            verdict = _stall_why(liveness) if liveness else ("", 0)
-            if verdict:                     # no liveness signal: the pct rule alone
+            live = liveness() if callable(liveness) else liveness
+            verdict = _stall_why(live) if live else ("", 0)   # no liveness signal: the pct rule alone
+            if verdict:
                 if verdict[0]:
                     detail["why"], detail["idle_s"] = verdict[0], int(verdict[1])
                 flags.append({"reason": "progress_stalled", "since": since("progress_stalled"),
@@ -2829,7 +2861,7 @@ def _tick_job(root, job, now_s, calib):
     if not (live or final_write):
         return False
     events = _load_events(os.path.join(root, "events", jid + ".jsonl"))
-    liveness = worker_liveness(root, job, now_s) if state == "running" else None
+    liveness = (lambda: worker_liveness(root, job, now_s)) if state == "running" else None
     obj = compute_progress(job, events, now_s, calib, prev, root, liveness)
     _emit_flag_events(root, jid, prev, obj, now_s)
 
