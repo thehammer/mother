@@ -1065,7 +1065,11 @@ _status_progress_section() {
           (if .moved_back then "  Moved back: \(.moved_back.reason) at \(.moved_back.at) (was \(.moved_back.from_pct)%)" else empty end),
           (if .paused then "  Paused: yes (figure and ETA frozen; paused time not counted)" else empty end),
           ((.flags // [])[]? | "  Flag: \(.reason) since \(.since) — " + (
-              if .reason == "progress_stalled" then "no progress for \(.detail.stuck_s / 60 | floor)m in \(.detail.stage)"
+              if .reason == "progress_stalled" then
+                (if .detail.why == "silent" then "no worker activity for \(.detail.idle_s / 60 | floor)m in \(.detail.stage)"
+                 elif .detail.why == "hung_tool" then "one tool call running \(.detail.idle_s / 60 | floor)m in \(.detail.stage)"
+                 elif .detail.why == "quiet_backstop" then "no output from the worker for \(.detail.idle_s / 60 | floor)m in \(.detail.stage)"
+                 else "no progress for \(.detail.stuck_s / 60 | floor)m in \(.detail.stage)" end)
               elif .reason == "burn_ahead" then "cost \(.detail.cost_frac * 100 | round)% vs progress \(.detail.progress_frac * 100 | round)%"
               else "" end)),
           ""'

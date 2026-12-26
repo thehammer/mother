@@ -818,7 +818,7 @@ Inner shapes (as recorded):
 - `signals.gates` is `null` (no gates configured) or `{passed, failed, total, attempt, max_attempts}`; the counts include
   Mother's built-in `clean_tree` and `pushed` pre-checks. `signals.checklist` is `{status: "unavailable"}` or
   `{status: "available", done, total, source}` (counts only; criterion text never leaves the host).
-- `flags[]` elements are `{reason, since, detail}` with `reason` one of `progress_stalled` (`detail {stage, stuck_s}`) or
+- `flags[]` elements are `{reason, since, detail}` with `reason` one of `progress_stalled` (`detail {stage, stuck_s, why?, idle_s?}`; `why` is `silent`, `hung_tool` or `quiet_backstop`, absent when no worker log was readable) or
   `burn_ahead` (`detail {cost_frac, progress_frac}`); `[]` when none. Flags are also reported in `attention_reasons`.
 - **`label` is the Mother-rendered display line, not a stage name.** It is the one string every surface shows, e.g.
   `≈5% · ETA ?`, `≈80% · gates ✗ attempt 1/3 · ETA ?`, `≈60% · gates 2/3 · ETA ~25m`, `≈100% · gates 5/5`,
@@ -839,7 +839,7 @@ Closed and documented; new reasons are additive. Acknowledgements live in
 
 | `reason` | Meaning |
 |---|---|
-| `progress_stalled` | no visible progress movement for too long |
+| `progress_stalled` | no visible progress movement for too long **and** no sign of worker life: no log line for `MOTHER_PROGRESS_SILENT_MIN_S` (1200; `silent`), one tool call heartbeating past `MOTHER_PROGRESS_TOOL_CAP_S` (5400; `hung_tool`), or no non-heartbeat line for `MOTHER_PROGRESS_QUIET_MAX_S` (7200; `quiet_backstop`). A commit or push on the job branch within `MOTHER_PROGRESS_COMMIT_LIFE_S` (1800) counts as life (local git only). |
 | `burn_ahead` | spend is running ahead of progress |
 | `gates_incomplete` | gates could not all run (`unavailable`/`not_run`) at presentation |
 | `decision_awaiting` | a decision is open and unanswered |

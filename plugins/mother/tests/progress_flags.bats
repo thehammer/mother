@@ -473,3 +473,117 @@ mkprog() {
     [[ "$(echo "$output" | grep -E '^s1'$'\t')" != *"%"* ]]
     [[ "$(echo "$output" | grep -E '^q1'$'\t')" != *"%"* ]]
 }
+
+# =============================================================================
+# (e) progress_stalled needs a silent worker
+# =============================================================================
+
+logline() {  # <id> <offset> <json-fields>   append one stream-json line written at T0+offset
+    mkdir -p "$MOTHER_ROOT/logs"
+    jq -nc --arg w "$(iso_at "$2")" --argjson f "$3" '$f + {written_at: $w}' >> "$MOTHER_ROOT/logs/$1.log"
+}
+hb() { logline "$1" "$2" "{\"type\":\"tool_progress\",\"heartbeat\":true,\"tool_use_id\":\"${4:-t1}\",\"elapsed_time_seconds\":$3}"; }
+real() { logline "$1" "$2" '{"type":"assistant"}'; }
+why() { pj "$1" '.flags[] | select(.reason == "progress_stalled") | .detail.why // "none"'; }
+
+@test "liveness: stuck pct but a fresh non-heartbeat log line raises nothing" {
+    cal_p90 300; plateau_job l1
+    real l1 1100
+    tick_ok 1180
+    [ "$(flag_count l1 progress_stalled)" = "0" ]
+}
+
+@test "liveness: stuck pct with only heartbeats of one live tool call under the cap raises nothing" {
+    cal_p90 300; plateau_job l2
+    real l2 100; hb l2 1130 1000; hb l2 1160 1030
+    tick_ok 1180
+    [ "$(flag_count l2 progress_stalled)" = "0" ]
+}
+
+@test "liveness: the 1.5h heartbeating tool call at 150s with a fresh log is not a stall" {
+    cal_p90 300; plateau_job l3
+    real l3 5000; hb l3 5370 150
+    tick_ok 5400
+    [ "$(flag_count l3 progress_stalled)" = "0" ]
+}
+
+@test "liveness: the same tool call heartbeating past the cap is hung_tool" {
+    cal_p90 300; plateau_job l4
+    real l4 100; hb l4 6000 5900; hb l4 6030 5930
+    tick_ok 6040
+    [ "$(flag_count l4 progress_stalled)" = "1" ]
+    [ "$(why l4)" = "hung_tool" ]
+    [ "$(pj l4 '.flags[0].detail.idle_s')" -gt 5400 ]
+}
+
+@test "liveness: no log line past the silent bound is silent, and idle_s says how long" {
+    cal_p90 300; plateau_job l5
+    real l5 100
+    tick_ok 1500
+    [ "$(why l5)" = "silent" ]
+    [ "$(pj l5 '.flags[0].detail.idle_s')" = "1400" ]
+}
+
+@test "liveness: heartbeats from different tool calls past the backstop are quiet_backstop" {
+    cal_p90 300; plateau_job l6
+    real l6 100; hb l6 7000 10 a; hb l6 7010 10 b
+    tick_ok 7300
+    [ "$(why l6)" = "quiet_backstop" ]
+}
+
+@test "liveness: a pct that has not been flat past the threshold never flags whatever the log says" {
+    cal_p90 300; build_job l7
+    tick_ok 0; tick_ok 300
+    tick_ok 480
+    [ "$(flag_count l7 progress_stalled)" = "0" ]
+}
+
+@test "liveness: a missing log falls back to the pct rule alone" {
+    cal_p90 300; plateau_job l8
+    tick_ok 1180
+    [ "$(flag_count l8 progress_stalled)" = "1" ]
+    [ "$(why l8)" = "none" ]
+}
+
+@test "liveness: an unreadable log never crashes the tick" {
+    cal_p90 300; plateau_job l9
+    mkdir -p "$MOTHER_ROOT/logs/l9.log"      # a directory where the log should be
+    tick_ok 1180
+    [ "$(flag_count l9 progress_stalled)" = "1" ]
+}
+
+@test "liveness: only the log tail is read" {
+    cal_p90 300; plateau_job l10
+    head -c 3000000 /dev/zero | tr '\0' 'x' > "$MOTHER_ROOT/logs/l10.log"; echo >> "$MOTHER_ROOT/logs/l10.log"
+    real l10 1150
+    run python3 - "$BATS_TEST_DIRNAME/../bin/mother-usage" "$MOTHER_ROOT/logs/l10.log" <<'PY'
+import sys, importlib.machinery, importlib.util
+ld = importlib.machinery.SourceFileLoader("mu", sys.argv[1]); spec = importlib.util.spec_from_loader("mu", ld)
+m = importlib.util.module_from_spec(spec); ld.exec_module(m)
+lines, _ = m._log_tail_lines(sys.argv[2])
+print(sum(len(l) for l in lines) <= m.PROGRESS_LOG_TAIL_BYTES, len(lines))
+PY
+    [ "$status" -eq 0 ]
+    [ "$output" = "True 1" ]
+    tick_ok 1180
+    [ "$(flag_count l10 progress_stalled)" = "0" ]
+}
+
+@test "liveness: the flag clears when activity resumes" {
+    cal_p90 300; plateau_job l11
+    real l11 100
+    tick_ok 1500
+    [ "$(flag_count l11 progress_stalled)" = "1" ]
+    real l11 1550
+    tick_ok 1560
+    [ "$(flag_count l11 progress_stalled)" = "0" ]
+    [ "$(count_att l11 cleared progress_stalled)" = "1" ]
+}
+
+@test "liveness: mother status renders the idle reason" {
+    cal_p90 300; plateau_job l12
+    real l12 100
+    tick_ok 1500
+    run mother status l12
+    [[ "$output" == *"no worker activity for 23m in build"* ]]
+}
