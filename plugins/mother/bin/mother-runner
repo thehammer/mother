@@ -3066,7 +3066,6 @@ _run_adherence_pending() {
                         ;;
                     blocked_for_human)
                         # cmd_adherence_review already transitioned to awaiting+adherence_blocked.
-                        _append_event "$id" "awaiting" "$(_adherence_surface_detail "$id" blocked_for_human)"
                         _log "adherence failed for $id (second attempt) — job is now awaiting (adherence_blocked)"
                         ;;
                 esac
