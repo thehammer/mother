@@ -2761,7 +2761,7 @@ _adherence_surface_detail() {
     notes=$(jq -r '.adherence_notes // ""' "$(_job_path "$id")" 2>/dev/null)
     jq -nc --arg reason "$reason" --arg status "$status" --arg notes "$notes" \
         '{reason: $reason, adherence_status: $status,
-          summary: ($notes | gsub("[\\n\\r\\t]+"; " ") | .[0:200])}'
+          summary: ($notes | gsub("[\\u0000-\\u001f\\u007f-\\u009f]+"; " ") | .[0:200])}'
 }
 
 # _drop_rework_if_pr_done <id> — a queued adherence rework (state ready,
@@ -2800,6 +2800,9 @@ _drop_rework_if_pr_done() {
          | .adherence_status = "rework_dropped" | .pending_answer = null
          | .finished_at = (.finished_at // $now) end' \
         --arg now "$(_iso_now)" || return 1
+    # The conditional update is a no-op if the job moved meanwhile: emit nothing then.
+    [ "$(jq -r '.adherence_status // ""' "$f" 2>/dev/null)" = "rework_dropped" ] \
+        && [ "$(jq -r '.state // ""' "$f" 2>/dev/null)" = "succeeded" ] || return 1
     _append_event "$id" "adherence_rework_dropped" \
         "$(jq -nc --arg reason "$reason" --arg pr_url "$pr_url" --arg verdict "$verdict" --arg notes "$notes" \
             '{reason: $reason, pr_url: $pr_url, verdict: $verdict, notes: $notes}')"

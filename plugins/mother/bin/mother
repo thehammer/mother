@@ -1651,7 +1651,7 @@ cmd_status() {
         _adh_status=$(jq -r '.adherence_status // ""' "$job_file" 2>/dev/null)
         case "$_adh_status" in
             failed_first|blocked_for_human|rework_dropped)
-                _adh_notes=$(jq -r '(.adherence_notes // "") | gsub("[\n\r\t]+"; " ") | .[0:200]' "$job_file" 2>/dev/null)
+                _adh_notes=$(jq -r '(.adherence_notes // "") | gsub("[\u0000-\u001f\u007f-\u009f]+"; " ") | .[0:200]' "$job_file" 2>/dev/null)
                 echo "Adherence: $_adh_status${_adh_notes:+ — $_adh_notes}"
                 ;;
         esac
