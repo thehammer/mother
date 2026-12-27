@@ -5,7 +5,12 @@
 # Everything runs against fixtures in a per-test temp dir (under MOTHER_ROOT)
 # via MOTHER_TESTS_DIR / MOTHER_BROKER_DIR / MOTHER_TEST_OUT and a stub `go` /
 # `gofmt` on PATH. Never starts the broker. A few tests read the REAL tests dir
-# (list/pick/check only; nothing is run).
+# (list/pick/check only; nothing is run) and the REAL workflow file (read as text).
+#
+# Sections 12+ cover the worker-mode shards of the PR checks and the `ci-ok`
+# verdict. A silent pass is the risk there, so every rejecting test first shows
+# that the unbroken fixture is accepted. Multi-assertion tests use helpers and
+# `[ ]` (bash 3.2 does not fail a test on a mid-test `[[ ]]` or `!`).
 
 load 'test_helper'
 
@@ -28,6 +33,8 @@ setup() {
     export MOTHER_TEST_OUT="$FX/out"
     mkdir -p "$MOTHER_TESTS_DIR" "$MOTHER_BROKER_DIR"
     unset MOTHER_TEST_STRICT_SKIPS MOTHER_TEST_LANES
+    # The PR checks export these; the fixtures set their own.
+    unset MOTHER_TEST_DISPATCH_MODE SHARDS WORKER_SHARDS NEEDS_JSON
 
     export STUB_GO_LOG="$FX/go.log"
     export MARKER_DIR="$FX/markers"
@@ -731,4 +738,843 @@ go_quarantine_fixture() {
     [ "$status" -eq 0 ]
     [ "$(echo "$output" | cut -f2 | sort)" = "$(printf 'a.bats\nb.bats\nc.bats\nd.bats')" ]
     [ -z "$(echo "$output" | cut -f1 | grep -v '^[12]$')" ]
+}
+
+# ------------------------------------------- 12. worker-mode helpers
+
+# mk_worker_list <name>... : the fixture's worker-mode-files.txt, with the comment header the real one has.
+mk_worker_list() {
+    { echo "# worker-mode lifecycle files"; printf '%s\n' "$@"; } > "$MOTHER_TESTS_DIR/worker-mode-files.txt"
+}
+
+mk_macos_bats() {
+    printf '# requires: macos - needs plutil\n@test "ok" {\n  true\n}\n' > "$MOTHER_TESTS_DIR/$1"
+}
+
+# mk_mode_bats <name.bats> : records the dispatch mode the test ran under, once per run.
+mk_mode_bats() {
+    printf '%s\n' \
+        '@test "mode" {' \
+        '  echo "${MOTHER_TEST_DISPATCH_MODE:-unset}" >> "$MARKER_DIR/$(basename "$BATS_TEST_FILENAME")"' \
+        '}' > "$MOTHER_TESTS_DIR/$1"
+}
+
+# assert_output_has <literal> : against the last `run`.
+assert_output_has() {
+    printf '%s\n' "$output" | grep -qF -- "$1" || { echo "output lacks '$1':"; echo "$output"; return 1; }
+}
+
+assert_status() {
+    [ "$status" -eq "$1" ] || { echo "status $status, want $1:"; echo "$output"; return 1; }
+}
+
+assert_failed() {
+    [ "$status" -ne 0 ] || { echo "expected a failure, got status 0:"; echo "$output"; return 1; }
+}
+
+# ------------------------------------------- 13. worker-list / assign / pick
+
+@test "worker-list prints the listed files in file order, skipping comments and blank lines" {
+    printf '# header\n\nc.bats\n# middle\na.bats\n\nb.bats' > "$MOTHER_TESTS_DIR/worker-mode-files.txt"
+    run "$TS" worker-list
+    assert_status 0
+    # the last entry has no trailing newline and must not be dropped
+    [ "$output" = "$(printf 'c.bats\na.bats\nb.bats')" ]
+}
+
+@test "worker-assign is greedy LPT over the listed files only" {
+    for f in a b c d e f g; do mk_bats "$f.bats"; done
+    printf 'a.bats\t10\nb.bats\t9\nc.bats\t8\nd.bats\t3\ne.bats\t3\nf.bats\t2\ng.bats\t100\n' \
+        > "$MOTHER_TESTS_DIR/shard-weights.tsv"
+    mk_worker_list f.bats e.bats d.bats c.bats b.bats a.bats
+    run "$TS" worker-assign 3
+    assert_status 0
+    got="$(printf '%s\n' "$output" | LC_ALL=C sort)"
+    want="$(printf '1\ta.bats\t10\n1\tf.bats\t2\n2\tb.bats\t9\n2\te.bats\t3\n3\tc.bats\t8\n3\td.bats\t3')"
+    [ "$got" = "$want" ]
+}
+
+@test "a new listed file with no weight is assigned automatically at the median weight" {
+    for f in a b c z; do mk_bats "$f.bats"; done
+    printf 'a.bats\t10\nb.bats\t2\nc.bats\t4\n' > "$MOTHER_TESTS_DIR/shard-weights.tsv"
+    mk_worker_list a.bats b.bats c.bats z.bats
+    run "$TS" worker-assign 3
+    assert_status 0
+    [ "$(printf '%s\n' "$output" | awk -F'\t' '$2 == "z.bats"' | wc -l | tr -d ' ')" = "1" ]
+    [ "$(printf '%s\n' "$output" | awk -F'\t' '$2 == "z.bats" { print $3 }')" = "4" ]
+}
+
+@test "worker-pick returns a shard's files heaviest first and is deterministic" {
+    for f in a b c d e f; do mk_bats "$f.bats"; done
+    printf 'a.bats\t10\nb.bats\t9\nc.bats\t8\nd.bats\t3\ne.bats\t3\nf.bats\t2\n' \
+        > "$MOTHER_TESTS_DIR/shard-weights.tsv"
+    mk_worker_list f.bats e.bats d.bats c.bats b.bats a.bats
+    run "$TS" worker-pick 1 3
+    assert_status 0
+    [ "$output" = "$(printf 'a.bats\nf.bats')" ]
+    run "$TS" worker-pick 3 3
+    assert_status 0
+    [ "$output" = "$(printf 'c.bats\nd.bats')" ]
+    [ "$("$TS" worker-pick 2 3)" = "$("$TS" worker-pick 2 3)" ]
+}
+
+@test "worker-pick rejects out-of-range or non-integer shard numbers" {
+    mk_bats a.bats; mk_bats b.bats
+    mk_worker_list a.bats b.bats
+    run "$TS" worker-pick 2 2
+    assert_status 0
+    [ -n "$output" ]
+    for spec in "0 2" "3 2" "x 2" "1 y" "1 0" "-1 2"; do
+        # shellcheck disable=SC2086
+        run "$TS" worker-pick $spec
+        assert_failed
+    done
+}
+
+# ------------------------------------------- 14. worker-check
+
+worker_check_fixture() {
+    mk_bats a.bats; mk_bats b.bats; mk_bats c.bats
+    mk_worker_list a.bats b.bats c.bats
+}
+
+worker_check_accepts() { # <W> <expected matrix>
+    local out rc=0
+    out="$("$TS" worker-check "$1" 2>"$FX/wc.err")" || rc=$?
+    [ "$rc" -eq 0 ] || { echo "worker-check $1 failed ($rc):"; cat "$FX/wc.err"; return 1; }
+    [ "$out" = "$2" ] || { echo "stdout '$out', want '$2'"; return 1; }
+}
+
+# worker_check_rejects <W> [needle] : non-zero, no matrix on stdout, and the needle is named.
+worker_check_rejects() {
+    local out rc=0
+    out="$("$TS" worker-check "$1" 2>"$FX/wc.err")" || rc=$?
+    [ "$rc" -ne 0 ] || { echo "worker-check '$1' accepted: $out"; return 1; }
+    case "$out" in *'[1'*) echo "a matrix reached stdout: $out"; return 1 ;; esac
+    [ -z "${2:-}" ] || { printf '%s\n' "$out"; cat "$FX/wc.err"; } | grep -qF -- "$2" \
+        || { echo "message does not name '$2':"; cat "$FX/wc.err"; return 1; }
+}
+
+@test "worker-check prints the matrix JSON on stdout and a per-shard table on stderr" {
+    worker_check_fixture
+    worker_check_accepts 2 "[1,2]"
+    [ "$(grep -c . "$FX/wc.err")" -ge 2 ]
+    # as many shards as files is the upper bound and is allowed
+    worker_check_accepts 3 "[1,2,3]"
+}
+
+@test "worker-check fails when a listed file does not exist" {
+    worker_check_fixture
+    worker_check_accepts 2 "[1,2]"
+    mk_worker_list a.bats ghost.bats c.bats
+    worker_check_rejects 2 ghost.bats
+}
+
+@test "worker-check fails when a listed file is not a top-level bats file" {
+    worker_check_fixture
+    worker_check_accepts 2 "[1,2]"
+    mkdir -p "$MOTHER_TESTS_DIR/sub"
+    printf '@test "x" {\n  true\n}\n' > "$MOTHER_TESTS_DIR/sub/deep.bats"
+    mk_worker_list a.bats sub/deep.bats
+    worker_check_rejects 2 sub/deep.bats
+    echo "notes" > "$MOTHER_TESTS_DIR/notes.txt"
+    mk_worker_list a.bats notes.txt
+    worker_check_rejects 2 notes.txt
+}
+
+@test "worker-check fails when a file is listed twice" {
+    worker_check_fixture
+    worker_check_accepts 2 "[1,2]"
+    mk_worker_list a.bats b.bats c.bats b.bats
+    worker_check_rejects 2 b.bats
+}
+
+@test "worker-check fails when a listed file is tagged macOS-only" {
+    worker_check_fixture
+    worker_check_accepts 2 "[1,2]"
+    mk_macos_bats b.bats
+    worker_check_rejects 2 b.bats
+}
+
+@test "worker-check fails when the list is empty or the list file is missing" {
+    worker_check_fixture
+    worker_check_accepts 2 "[1,2]"
+    printf '# only comments\n\n' > "$MOTHER_TESTS_DIR/worker-mode-files.txt"
+    worker_check_rejects 1 worker-mode-files.txt
+    rm -f "$MOTHER_TESTS_DIR/worker-mode-files.txt"
+    worker_check_rejects 1 worker-mode-files.txt
+}
+
+@test "worker-check fails for more shards than listed files or an invalid shard count" {
+    worker_check_fixture
+    worker_check_accepts 3 "[1,2,3]"
+    worker_check_rejects 4
+    worker_check_rejects 0
+    worker_check_rejects x
+    worker_check_rejects ""
+}
+
+# ------------------------------------------- 15. verify-ran
+
+# mk_timings <artifact dir name> <file>... : $TD/<name>/timings.tsv with one line per file.
+mk_timings() {
+    local d="$TD/$1" f
+    shift
+    mkdir -p "$d"
+    : > "$d/timings.tsv"
+    for f in "$@"; do printf '%s\t1\n' "$f" >> "$d/timings.tsv"; done
+}
+
+# Linux set a,b,c,d (m is macOS-only); worker list a,c; 2 shards of each, all ran.
+verify_fixture() {
+    mk_bats a.bats; mk_bats b.bats; mk_bats c.bats; mk_bats d.bats; mk_macos_bats m.bats
+    mk_worker_list a.bats c.bats
+    TD="$FX/timings"
+    mk_timings bats-timings-1 a.bats b.bats
+    mk_timings bats-timings-2 c.bats d.bats
+    mk_timings bats-worker-timings-1 a.bats
+    mk_timings bats-worker-timings-2 c.bats
+}
+
+verify_accepts() {
+    run "$TS" verify-ran "$TD" 2 2
+    assert_status 0
+}
+
+# verify_rejects <needle>... : non-zero and every needle is named.
+verify_rejects() {
+    local n
+    run "$TS" verify-ran "$TD" 2 2
+    assert_failed || return 1
+    for n in "$@"; do assert_output_has "$n" || return 1; done
+}
+
+@test "verify-ran accepts a run where every assigned file ran exactly once" {
+    verify_fixture
+    verify_accepts
+}
+
+@test "verify-ran fails when a Linux file did not run" {
+    verify_fixture
+    verify_accepts
+    mk_timings bats-timings-2 c.bats
+    verify_rejects d.bats
+}
+
+@test "verify-ran does not let a worker-shard run stand in for a missing Linux run" {
+    verify_fixture
+    verify_accepts
+    mk_timings bats-timings-1 b.bats
+    verify_rejects a.bats
+}
+
+@test "verify-ran does not let a Linux-shard run stand in for a missing worker run" {
+    verify_fixture
+    verify_accepts
+    mk_timings bats-worker-timings-2
+    verify_rejects c.bats
+}
+
+@test "verify-ran fails when a file ran in two Linux shards or twice in one" {
+    verify_fixture
+    verify_accepts
+    mk_timings bats-timings-2 c.bats d.bats a.bats
+    verify_rejects a.bats
+    mk_timings bats-timings-2 c.bats d.bats d.bats
+    verify_rejects d.bats
+}
+
+@test "verify-ran fails when a file ran in two worker shards" {
+    verify_fixture
+    verify_accepts
+    mk_timings bats-worker-timings-2 c.bats a.bats
+    verify_rejects a.bats
+}
+
+@test "verify-ran fails on a stray file nobody assigned" {
+    verify_fixture
+    verify_accepts
+    mk_timings bats-timings-2 c.bats d.bats stray.bats
+    verify_rejects stray.bats
+    mk_timings bats-timings-2 c.bats d.bats m.bats
+    verify_rejects m.bats
+    mk_timings bats-timings-2 c.bats d.bats
+    mk_timings bats-worker-timings-2 c.bats b.bats
+    verify_rejects b.bats
+}
+
+@test "verify-ran names every file at fault, not just the first" {
+    verify_fixture
+    verify_accepts
+    mk_timings bats-timings-2 c.bats zz-stray.bats
+    mk_timings bats-worker-timings-1
+    verify_rejects d.bats zz-stray.bats a.bats
+}
+
+@test "verify-ran fails when a shard artifact is missing even though every file ran" {
+    verify_fixture
+    verify_accepts
+    mk_timings bats-timings-1 a.bats b.bats c.bats d.bats
+    rm -f "$TD/bats-timings-2/timings.tsv"; rmdir "$TD/bats-timings-2"
+    verify_rejects bats-timings-2
+    mk_timings bats-timings-1 a.bats b.bats
+    mk_timings bats-timings-2 c.bats d.bats
+    verify_accepts
+    mk_timings bats-worker-timings-1 a.bats c.bats
+    rm -f "$TD/bats-worker-timings-2/timings.tsv"; rmdir "$TD/bats-worker-timings-2"
+    verify_rejects bats-worker-timings-2
+}
+
+@test "verify-ran fails when a shard directory has no timings.tsv" {
+    verify_fixture
+    verify_accepts
+    mk_timings bats-timings-1 a.bats b.bats c.bats d.bats
+    rm -f "$TD/bats-timings-2/timings.tsv"
+    verify_rejects bats-timings-2
+    mk_timings bats-timings-1 a.bats b.bats
+    mk_timings bats-timings-2 c.bats d.bats
+    mk_timings bats-worker-timings-1 a.bats c.bats
+    rm -f "$TD/bats-worker-timings-2/timings.tsv"
+    verify_rejects bats-worker-timings-2
+}
+
+@test "verify-ran fails on an extra shard directory, even an empty one" {
+    verify_fixture
+    verify_accepts
+    mk_timings bats-timings-3
+    verify_rejects bats-timings-3
+    rm -f "$TD/bats-timings-3/timings.tsv"; rmdir "$TD/bats-timings-3"
+    verify_accepts
+    mk_timings bats-worker-timings-3
+    verify_rejects bats-worker-timings-3
+}
+
+@test "verify-ran fails when the timings dir is missing or the shard counts are invalid" {
+    verify_fixture
+    verify_accepts
+    run "$TS" verify-ran "$FX/no-such-dir" 2 2
+    assert_failed
+    for spec in "x 2" "2 y" "3 2" "2 3" "2"; do
+        # shellcheck disable=SC2086
+        run "$TS" verify-ran "$TD" $spec
+        assert_failed
+    done
+}
+
+@test "verify-ran accepts the timings that real Linux and worker shard runs write" {
+    for f in a b c d; do mk_marker_bats "$f.bats"; done
+    mk_macos_bats m.bats
+    mk_worker_list a.bats c.bats
+    TD="$FX/timings"
+    for n in 1 2; do
+        MOTHER_TEST_OUT="$TD/bats-timings-$n" run "$RT" --shard "$n/2"
+        assert_status 0
+        MOTHER_TEST_OUT="$TD/bats-worker-timings-$n" run "$RT" --worker-shard "$n/2"
+        assert_status 0
+    done
+    verify_accepts
+}
+
+# ------------------------------------------- 16. run-tests.sh --worker-shard
+
+@test "--worker-shard rejects malformed or out-of-range specs and runs nothing" {
+    mk_marker_bats a.bats
+    mk_worker_list a.bats
+    for spec in 0/3 4/3 x/y 3 " " "1/x"; do
+        run "$RT" --worker-shard "$spec"
+        assert_failed
+        run "$RT" "--worker-shard=$spec"
+        assert_failed
+    done
+    run "$RT" --worker-shard
+    assert_failed
+    [ ! -s "$STUB_GO_LOG" ]
+    [ ! -d "$MOTHER_TEST_OUT/tap" ]
+    [ ! -f "$MARKER_DIR/a.bats" ]
+    run "$RT" --worker-shard 1/1
+    assert_status 0
+    [ "$(lines_in "$MARKER_DIR/a.bats")" -eq 1 ]
+}
+
+@test "--worker-shard runs its files in worker dispatch mode, in both spellings; --shard does not" {
+    mk_mode_bats a.bats
+    mk_worker_list a.bats
+    run "$RT" --worker-shard 1/1
+    assert_status 0
+    run "$RT" --worker-shard=1/1
+    assert_status 0
+    run "$RT" --shard 1/1
+    assert_status 0
+    [ "$(cat "$MARKER_DIR/a.bats")" = "$(printf 'worker\nworker\nunset')" ]
+}
+
+@test "--worker-shard 1/2 and 2/2 run every listed file exactly once and no unlisted file" {
+    for f in a b c d e x; do mk_marker_bats "$f.bats"; done
+    mk_worker_list a.bats b.bats c.bats d.bats e.bats
+    for n in 1 2; do
+        run "$RT" --worker-shard "$n/2"
+        assert_status 0
+        # the timings of a shard are exactly its own picks
+        [ "$(cut -f1 "$MOTHER_TEST_OUT/timings.tsv" | LC_ALL=C sort)" = "$("$TS" worker-pick "$n" 2 | LC_ALL=C sort)" ]
+    done
+    for f in a b c d e; do [ "$(lines_in "$MARKER_DIR/$f.bats")" -eq 1 ]; done
+    [ ! -f "$MARKER_DIR/x.bats" ]
+}
+
+@test "--worker-shard builds the broker, skips the Go half, and a build failure fails the shard" {
+    mk_marker_bats a.bats
+    mk_worker_list a.bats
+    run "$RT" --worker-shard 1/1
+    assert_status 0
+    grep -q ' build ' "$STUB_GO_LOG"
+    [ "$(grep -cE ' (test|vet) |^gofmt' "$STUB_GO_LOG")" = "0" ]
+    export STUB_GO_FAIL_BUILD=1
+    run "$RT" --worker-shard 1/1
+    assert_failed
+    [ "$(lines_in "$MARKER_DIR/a.bats")" -eq 1 ]
+}
+
+@test "--worker-shard is red when a file fails and still runs the rest" {
+    mk_failing_bats a.bats
+    mk_marker_bats b.bats
+    mk_worker_list a.bats b.bats
+    run "$RT" --worker-shard 1/1
+    assert_failed
+    assert_output_has "FAIL a.bats"
+    [ "$(lines_in "$MARKER_DIR/b.bats")" -eq 1 ]
+}
+
+@test "--worker-shard does not run worker-check itself" {
+    mk_marker_bats a.bats
+    # a macOS tag makes worker-check reject the list; the shard runner just runs its pick
+    { echo "# requires: macos"; cat "$MOTHER_TESTS_DIR/a.bats"; } > "$FX/tagged" && cp "$FX/tagged" "$MOTHER_TESTS_DIR/a.bats"
+    mk_worker_list a.bats
+    run "$RT" --worker-shard 1/1
+    assert_status 0
+    [ "$(lines_in "$MARKER_DIR/a.bats")" -eq 1 ]
+}
+
+@test "--shard with an empty pick is red, not a silent pass" {
+    mk_marker_bats a.bats
+    run "$RT" --shard 2/2
+    assert_status 1
+    assert_output_has "run-tests: shard 2/2 has no files"
+    [ ! -f "$MARKER_DIR/a.bats" ]
+}
+
+@test "--worker-shard with an empty pick is red, not a silent pass" {
+    mk_marker_bats a.bats
+    mk_worker_list a.bats
+    run "$RT" --worker-shard 2/2
+    assert_status 1
+    assert_output_has "run-tests: shard 2/2 has no files"
+    [ ! -f "$MARKER_DIR/a.bats" ]
+}
+
+# ------------------------------------------- 17. ci-ok.sh
+
+good_needs() {
+    cat <<'EOF'
+{"go":{"result":"success","outputs":{}},
+ "shard-plan":{"result":"success","outputs":{"matrix":"[1,2]"}},
+ "bats":{"result":"success","outputs":{}},
+ "bats-macos":{"result":"success","outputs":{}},
+ "bats-worker-mode":{"result":"success","outputs":{}}}
+EOF
+}
+
+ciok_fixture() {
+    CIOK="$SCRIPTS/ci-ok.sh"
+    verify_fixture
+    export SHARDS=2 WORKER_SHARDS=2
+    NJ="$FX/needs.json"
+    good_needs > "$NJ"
+}
+
+mutate_needs() { # <jq filter> : rewrite the needs file from the good one
+    good_needs | jq -c "$1" > "$NJ"
+}
+
+ciok_accepts() {
+    run "$CIOK" "$NJ" "$TD"
+    assert_status 0 || return 1
+    [ "$(printf '%s\n' "$output" | grep -c '^::error')" = "0" ] || { echo "$output"; return 1; }
+}
+
+# ciok_is_red : exit 1 exactly, with at least one ::error:: line.
+ciok_is_red() {
+    assert_status 1 || return 1
+    printf '%s\n' "$output" | grep -q '^::error::' || { echo "no ::error:: line:"; echo "$output"; return 1; }
+}
+
+# error_names <word> : some ::error:: line names exactly this job or variable (`bats` is not `bats-macos`).
+error_names() {
+    printf '%s\n' "$output" | grep '^::error' | grep -qE -- "(^|[^A-Za-z0-9_-])$1([^A-Za-z0-9_-]|\$)" \
+        || { echo "no ::error:: line names '$1':"; echo "$output"; return 1; }
+}
+
+@test "ci-ok.sh is green when every job succeeded and every file ran" {
+    ciok_fixture
+    ciok_accepts
+}
+
+@test "ci-ok.sh reads the JSON from a named environment variable as well as from a file" {
+    ciok_fixture
+    export NEEDS_JSON
+    NEEDS_JSON="$(good_needs)"
+    # a file of the same name in the cwd does not shadow the variable
+    echo '{}' > "$FX/NEEDS_JSON"
+    cd "$FX"
+    run "$CIOK" NEEDS_JSON "$TD"
+    assert_status 0
+    NEEDS_JSON="$(good_needs | jq -c '.go.result = "failure"')"
+    run "$CIOK" NEEDS_JSON "$TD"
+    ciok_is_red
+    error_names go
+}
+
+@test "ci-ok.sh writes a job result table to the step summary, green or red" {
+    ciok_fixture
+    export GITHUB_STEP_SUMMARY="$FX/summary.md"
+    : > "$GITHUB_STEP_SUMMARY"
+    ciok_accepts
+    grep -qF '| job | result |' "$GITHUB_STEP_SUMMARY"
+    grep -qF '| go | success |' "$GITHUB_STEP_SUMMARY"
+    grep -qF '| bats-worker-mode | success |' "$GITHUB_STEP_SUMMARY"
+    : > "$GITHUB_STEP_SUMMARY"
+    mutate_needs '.bats.result = "failure"'
+    run "$CIOK" "$NJ" "$TD"
+    ciok_is_red
+    grep -qF '| bats | failure |' "$GITHUB_STEP_SUMMARY"
+}
+
+@test "ci-ok.sh is red for any result other than success" {
+    ciok_fixture
+    ciok_accepts
+    for filter in '.["bats-worker-mode"].result = "failure"' \
+                  '.["bats-worker-mode"].result = "cancelled"' \
+                  '.["bats-worker-mode"].result = "skipped"' \
+                  '.["bats-worker-mode"].result = ""' \
+                  'del(.["bats-worker-mode"].result)'; do
+        mutate_needs "$filter"
+        run "$CIOK" "$NJ" "$TD"
+        ciok_is_red
+        error_names bats-worker-mode
+    done
+}
+
+@test "ci-ok.sh is red when any one of the jobs failed, expected or not" {
+    ciok_fixture
+    ciok_accepts
+    for job in go shard-plan bats bats-macos bats-worker-mode newly-added; do
+        mutate_needs ".[\"$job\"] = {\"result\": \"failure\", \"outputs\": {}}"
+        run "$CIOK" "$NJ" "$TD"
+        ciok_is_red
+        error_names "$job"
+    done
+}
+
+@test "ci-ok.sh is red when an expected job is absent from the JSON" {
+    ciok_fixture
+    ciok_accepts
+    for job in go shard-plan bats bats-macos bats-worker-mode; do
+        mutate_needs "del(.[\"$job\"])"
+        run "$CIOK" "$NJ" "$TD"
+        ciok_is_red
+        error_names "$job"
+    done
+}
+
+@test "ci-ok.sh is red on empty, invalid or non-object input" {
+    ciok_fixture
+    ciok_accepts
+    for body in '' '   ' 'not json' '{"go":' '{}' '[]' 'null' '"success"'; do
+        printf '%s' "$body" > "$NJ"
+        run "$CIOK" "$NJ" "$TD"
+        ciok_is_red || { echo "input: '$body'"; return 1; }
+        export NEEDS_JSON="$body"
+        run "$CIOK" NEEDS_JSON "$TD"
+        ciok_is_red || { echo "env input: '$body'"; return 1; }
+    done
+    unset NEEDS_JSON
+    run "$CIOK" NEEDS_JSON "$TD"
+    ciok_is_red
+    run "$CIOK" "$FX/no-such-needs.json" "$TD"
+    ciok_is_red
+}
+
+@test "ci-ok.sh prints one error line for every reason" {
+    ciok_fixture
+    ciok_accepts
+    mutate_needs '.go.result = "failure" | .bats.result = "cancelled" | del(.["bats-macos"])'
+    run "$CIOK" "$NJ" "$TD"
+    ciok_is_red
+    error_names go
+    error_names bats
+    error_names bats-macos
+    [ "$(printf '%s\n' "$output" | grep -c '^::error::')" = "3" ]
+}
+
+@test "ci-ok.sh is red when every job succeeded but a file did not run" {
+    ciok_fixture
+    ciok_accepts
+    mk_timings bats-worker-timings-2
+    run "$CIOK" "$NJ" "$TD"
+    ciok_is_red
+    assert_output_has c.bats
+    mk_timings bats-worker-timings-2 c.bats
+    mk_timings bats-timings-2 c.bats
+    run "$CIOK" "$NJ" "$TD"
+    ciok_is_red
+    assert_output_has d.bats
+}
+
+@test "ci-ok.sh is red when the timings dir is missing" {
+    ciok_fixture
+    ciok_accepts
+    run "$CIOK" "$NJ" "$FX/no-such-dir"
+    ciok_is_red
+}
+
+@test "ci-ok.sh is red when SHARDS or WORKER_SHARDS is missing, non-integer or wrong" {
+    ciok_fixture
+    ciok_accepts
+    for var in SHARDS WORKER_SHARDS; do
+        for val in __unset__ "" x 2x; do
+            export SHARDS=2 WORKER_SHARDS=2
+            if [ "$val" = __unset__ ]; then unset "$var"; else export "$var=$val"; fi
+            run "$CIOK" "$NJ" "$TD"
+            ciok_is_red
+            error_names "$var"
+        done
+        export SHARDS=2 WORKER_SHARDS=2
+        export "$var=3"
+        run "$CIOK" "$NJ" "$TD"
+        ciok_is_red
+    done
+}
+
+@test "ci-ok.sh skips the ran-exactly-once check when a job already failed, and says so" {
+    ciok_fixture
+    ciok_accepts
+    mk_timings bats-timings-2 c.bats
+    mutate_needs '.bats.result = "failure"'
+    run "$CIOK" "$NJ" "$TD"
+    ciok_is_red
+    printf '%s\n' "$output" | grep -qi 'skip'
+    [ "$(printf '%s\n' "$output" | grep -cF d.bats)" = "0" ]
+}
+
+@test "ci-ok.sh declares the expected job list once, on one line" {
+    [ "$(grep -c '^EXPECTED_JOBS=' "$SCRIPTS/ci-ok.sh")" = "1" ]
+    grep -qx 'EXPECTED_JOBS="go shard-plan bats bats-macos bats-worker-mode"' "$SCRIPTS/ci-ok.sh"
+}
+
+# ------------------------------------------- 18. PR-check workflow wiring
+
+workflow_file() { echo "$_PLUGIN_DIR/../../.github/workflows/test.yml"; }
+
+# stdin: workflow without comment lines. stdout: the body of job <key>.
+job_block() {
+    awk -v head="  $1:" '
+        $0 == head { on = 1; next }
+        on && (/^  [^ ]/ || /^[^ ]/) { on = 0 }
+        on'
+}
+
+# check_workflow <file> : prints `wiring: <code>: ...` per problem; non-zero when there is any.
+check_workflow() {
+    local src ciok worker plan expected needs verdict step bad=0
+    src="$(grep -v '^[[:space:]]*#' "$1")"
+    ciok="$(printf '%s\n' "$src" | job_block ci-ok)"
+    worker="$(printf '%s\n' "$src" | job_block bats-worker-mode)"
+    plan="$(printf '%s\n' "$src" | job_block shard-plan)"
+    _bad() { echo "wiring: $1: $2"; bad=1; }
+    _has() { printf '%s\n' "$1" | grep -qE -- "$2"; }
+
+    # --- the required check itself
+    [ -n "$ciok" ] || _bad job-key "no job keyed ci-ok"
+    _has "$ciok" '^    name: ci-ok[[:space:]]*$' || _bad job-name "the ci-ok job is not named ci-ok"
+    expected="$(sed -n 's/^EXPECTED_JOBS="\(.*\)"$/\1/p' "$SCRIPTS/ci-ok.sh" 2>/dev/null | tr ' ' '\n' | grep . | LC_ALL=C sort)"
+    needs="$(printf '%s\n' "$ciok" | awk '
+        /^    needs:/ { on = 1; sub(/^    needs:/, ""); print; next }
+        on && /^      - / { sub(/^      - /, ""); print; next }
+        { on = 0 }' | tr '][,' '   ' | tr ' ' '\n' | grep . | LC_ALL=C sort)"
+    { [ -n "$expected" ] && [ "$needs" = "$expected" ]; } \
+        || _bad needs "ci-ok needs [$(echo $needs)], ci-ok.sh expects [$(echo $expected)]"
+    _has "$ciok" '^    if: (always\(\)|\$\{\{ *always\(\) *\}\})[[:space:]]*$' || _bad always "ci-ok lacks if: always()"
+    _has "$ciok" 'toJSON\(needs\)' || _bad needs-json "ci-ok does not pass toJSON(needs)"
+
+    # --- the verdict is ci-ok.sh's exit status and nothing else
+    verdict="$(printf '%s\n' "$ciok" | grep -F 'scripts/ci-ok.sh')"
+    { [ "$(printf '%s\n' "$verdict" | grep -c .)" = "1" ] \
+        && _has "$verdict" '^ +(- )?run: (bash )?(\./)?plugins/mother/scripts/ci-ok\.sh( [^|&;]*)?$'; } \
+        || _bad verdict "the verdict must be one single-line run of ci-ok.sh: '$verdict'"
+    step="$(printf '%s\n' "$ciok" | awk '
+        function flush() { if (buf ~ /scripts\/ci-ok\.sh/) printf "%s", buf; buf = "" }
+        /^      - / { flush() }
+        { buf = buf $0 "\n" }
+        END { flush() }')"
+    if printf '%s\n' "$step" | grep -E '^(      - |        )if:' | grep -qvF 'always()'; then
+        _bad verdict-step "the verdict step can be skipped by an if:"
+    fi
+    # continue-on-error is tolerated on artifact downloads only (verify-ran then fails closed)
+    printf '%s\n' "$src" | awk '
+        function flush() { if (coe && !dl) n++; coe = 0; dl = 0 }
+        /^      - / || /^  [^ ]/ { flush() }
+        /uses: actions\/download-artifact/ { dl = 1 }
+        /continue-on-error:/ && !/continue-on-error:[[:space:]]*false[[:space:]]*$/ { coe = 1 }
+        END { flush(); exit n ? 1 : 0 }' || _bad continue-on-error "continue-on-error outside a download-artifact step"
+    if printf '%s\n' "$src" | grep -F 'run-tests.sh' | grep -qF '||'; then
+        _bad swallowed-exit "a run-tests.sh line swallows its exit status"
+    fi
+
+    # --- a required check must always report
+    if printf '%s\n' "$src" | grep -qE "(^[[:space:]]*(-[[:space:]]+)?|[{,][[:space:]]*)[\"']?paths(-ignore)?[\"']?[[:space:]]*:"; then
+        _bad paths "a paths / paths-ignore filter is present"
+    fi
+
+    # --- the worker-mode matrix
+    printf '%s\n' "$src" | awk '/^env:/ { on = 1; next } /^[^ ]/ { on = 0 } on' \
+        | grep -qE "^  WORKER_SHARDS:[[:space:]]*[\"']?[1-9][0-9]*[\"']?[[:space:]]*\$" \
+        || _bad worker-shards-env "WORKER_SHARDS is not set in the workflow env"
+    { _has "$plan" 'test-shards\.sh worker-check "\$WORKER_SHARDS"' && _has "$plan" '^      worker_matrix:'; } \
+        || _bad worker-plan "shard-plan does not guard and publish the worker matrix"
+    { _has "$worker" '^ +shard: \$\{\{ *fromJSON\(needs\.shard-plan\.outputs\.worker_matrix\) *\}\}' \
+        && _has "$worker" '^    needs:.*shard-plan'; } \
+        || _bad worker-matrix "bats-worker-mode does not take its matrix from shard-plan's worker_matrix"
+    _has "$worker" "^ +MOTHER_TEST_DISPATCH_MODE:[[:space:]]*[\"']?worker[\"']?[[:space:]]*\$" \
+        || _bad worker-mode "MOTHER_TEST_DISPATCH_MODE: worker is gone"
+    _has "$worker" '^ +(- )?run: \./plugins/mother/scripts/run-tests\.sh --worker-shard "\$SHARD/\$WORKER_SHARDS"[[:space:]]*$' \
+        || _bad worker-run "bats-worker-mode does not run run-tests.sh --worker-shard"
+    _has "$worker" '^ +SHARD: \$\{\{ *matrix\.shard *\}\}' || _bad worker-shard-env "SHARD is not the matrix shard"
+    { _has "$worker" '^ +name: bats-worker-timings-\$\{\{ *matrix\.shard *\}\}[[:space:]]*$' \
+        && ! _has "$worker" 'name: bats-timings-'; } \
+        || _bad worker-upload "worker timings are not uploaded as bats-worker-timings-<shard>"
+
+    return "$bad"
+}
+
+real_workflow_is_wired() {
+    check_workflow "$(workflow_file)" || { echo "the real workflow is not wired"; return 1; }
+}
+
+# assert_caught <code> <filter command...> : the real workflow passes, the filtered copy does not.
+assert_caught() {
+    local code="$1" copy="$FX/wf.yml"
+    shift
+    real_workflow_is_wired || return 1
+    "$@" < "$(workflow_file)" > "$copy" || return 1
+    if cmp -s "$(workflow_file)" "$copy"; then echo "mutation changed nothing: $*"; return 1; fi
+    run check_workflow "$copy"
+    assert_failed || return 1
+    assert_output_has "wiring: $code:"
+}
+
+# insert_after <awk regex> <line> : stdin filter.
+insert_after() {
+    awk -v re="$1" -v add="$2" '{ print } $0 ~ re { print add }'
+}
+
+VERDICT_RE='run: .*scripts/ci-ok[.]sh'
+
+@test "the real PR-check workflow is wired to ci-ok.sh and the worker shards" {
+    real_workflow_is_wired
+    grep -qE '^  WORKER_SHARDS:[[:space:]]*"?3"?[[:space:]]*$' "$(workflow_file)"
+}
+
+@test "wiring allows comments about paths and continue-on-error on artifact downloads" {
+    real_workflow_is_wired
+    { echo "# paths: and paths-ignore: are forbidden here"
+      insert_after 'uses: actions/download-artifact' '        continue-on-error: true' < "$(workflow_file)"
+    } > "$FX/wf.yml"
+    run check_workflow "$FX/wf.yml"
+    assert_status 0
+}
+
+@test "wiring fails when ci-ok needs differ from the jobs ci-ok.sh expects" {
+    assert_caught needs sed -E '/^    needs: \[/ s/(, )?bats-worker-mode//'
+    assert_caught needs sed -E 's/^(    needs: \[)/\1extra-job, /'
+}
+
+@test "wiring fails when ci-ok loses if: always()" {
+    assert_caught always sed -E '/^    if: (\$\{\{ )?always\(\)/d'
+}
+
+@test "wiring fails when the ci-ok job is renamed or re-keyed" {
+    assert_caught job-name sed 's/^    name: ci-ok$/    name: all-green/'
+    assert_caught job-key sed 's/^  ci-ok:$/  ci-green:/'
+}
+
+@test "wiring fails when a paths or paths-ignore filter appears" {
+    assert_caught paths insert_after '^  pull_request:' "    paths: ['plugins/**']"
+    assert_caught paths insert_after '^    branches:' "    paths-ignore: ['docs/**']"
+    assert_caught paths sed 's/^  pull_request:$/  pull_request: {paths: [plugins]}/'
+}
+
+@test "wiring fails when the verdict comes from something other than ci-ok.sh" {
+    assert_caught verdict sed -E 's#^( *(- )?run: ).*scripts/ci-ok[.]sh.*#\1echo green#'
+    assert_caught verdict sed -E "/run: .*scripts\/ci-ok[.]sh/ s/\$/ || true/"
+    assert_caught verdict sed -E "/run: .*scripts\/ci-ok[.]sh/ s/\$/; exit 0/"
+    assert_caught needs-json sed -E 's/toJSON\(needs\)/toJSON(github)/'
+}
+
+@test "wiring fails when the verdict or a test job can fail without turning red" {
+    assert_caught continue-on-error insert_after "$VERDICT_RE" '        continue-on-error: true'
+    assert_caught continue-on-error insert_after '^  ci-ok:$' '    continue-on-error: true'
+    assert_caught continue-on-error insert_after '^  bats-worker-mode:$' '    continue-on-error: true'
+    assert_caught verdict-step insert_after "$VERDICT_RE" '        if: false'
+    assert_caught swallowed-exit sed -E '/run: .*run-tests[.]sh --worker-shard/ s/$/ || true/'
+}
+
+@test "wiring fails when WORKER_SHARDS is not set in env" {
+    assert_caught worker-shards-env sed -E '/^  WORKER_SHARDS:/d'
+}
+
+@test "wiring fails when the worker matrix is not the one shard-plan checked" {
+    assert_caught worker-matrix sed 's/outputs\.worker_matrix/outputs.matrix/'
+    assert_caught worker-plan sed 's/test-shards\.sh worker-check/test-shards.sh check/'
+}
+
+@test "wiring fails when the worker job stops running worker-mode shards or uploading their timings" {
+    assert_caught worker-mode sed -E '/MOTHER_TEST_DISPATCH_MODE:/d'
+    assert_caught worker-run sed 's/run-tests\.sh --worker-shard "\$SHARD\/\$WORKER_SHARDS"/run-tests.sh --shard "$SHARD\/$WORKER_SHARDS"/'
+    assert_caught worker-upload sed 's/name: bats-worker-timings-/name: bats-timings-worker-/'
+}
+
+# ------------------------------------------- 19. the real worker list
+
+# The entries of the REAL list, read without the script under test.
+real_worker_entries() {
+    grep -v -e '^#' -e '^[[:space:]]*$' "$_PLUGIN_DIR/tests/worker-mode-files.txt"
+}
+
+@test "every real worker-mode file lands in exactly one worker shard for W=1, 3 and 12" {
+    unset MOTHER_TESTS_DIR MOTHER_BROKER_DIR
+    [ "$("$TS" worker-list)" = "$(real_worker_entries)" ]
+    want="$(real_worker_entries | LC_ALL=C sort)"
+    for w in 1 3 12; do
+        got=""
+        n=1
+        while [ "$n" -le "$w" ]; do
+            got="$got$("$TS" worker-pick "$n" "$w")
+"
+            n=$((n + 1))
+        done
+        [ "$(printf '%s' "$got" | grep . | LC_ALL=C sort)" = "$want" ] || { echo "W=$w:"; echo "$got"; return 1; }
+    done
+}
+
+@test "the real worker list passes worker-check with 3 shards" {
+    unset MOTHER_TESTS_DIR MOTHER_BROKER_DIR
+    out="$("$TS" worker-check 3 2>/dev/null)"
+    [ "$out" = "[1,2,3]" ]
+}
+
+@test "the real worker plan gives failover_resume.bats a shard of its own" {
+    unset MOTHER_TESTS_DIR MOTHER_BROKER_DIR
+    plan="$("$TS" worker-assign 3)"
+    shard="$(printf '%s\n' "$plan" | awk -F'\t' '$2 == "failover_resume.bats" { print $1 }')"
+    [ -n "$shard" ]
+    [ "$(printf '%s\n' "$plan" | awk -F'\t' -v s="$shard" '$1 == s' | wc -l | tr -d ' ')" = "1" ]
 }

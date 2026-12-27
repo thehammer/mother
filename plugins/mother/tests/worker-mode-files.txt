@@ -1,4 +1,5 @@
-# Lifecycle files the CI job `bats (worker mode)` runs with MOTHER_TEST_DISPATCH_MODE=worker (cluster P1-5).
+# Lifecycle files the PR-check jobs `bats (worker mode k/3)` run with MOTHER_TEST_DISPATCH_MODE=worker
+# (cluster P1-5), split between them by `test-shards.sh worker-assign`.
 # One file name per line (relative to plugins/mother/tests). Each must pass unmodified, or with a mode-aware
 # helper change; see the P1-5 PR body.
 worker_lifecycle.bats

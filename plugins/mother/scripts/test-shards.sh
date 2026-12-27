@@ -11,6 +11,14 @@
 #                                       JSON ([1,..,M]) on stdout and a per-shard weight table on stderr
 #   test-shards.sh weights <dir>...     merge `timings.tsv` files under the dirs into tests/shard-weights.tsv
 #   test-shards.sh lanes K <file>...    split a file list into K LPT lanes: `lane<TAB>file`
+#   test-shards.sh worker-list          the files in tests/worker-mode-files.txt, in file order
+#   test-shards.sh worker-assign W      `shard<TAB>file<TAB>weight` for every worker-mode file (same LPT and weights)
+#   test-shards.sh worker-pick N W      worker shard N's files (of W), heaviest first
+#   test-shards.sh worker-check W       guard for the worker list (exists, once, not macOS, W <= files); prints
+#                                       the matrix JSON ([1,..,W]) on stdout and a per-shard table on stderr
+#   test-shards.sh verify-ran <dir> M W fail unless the timings under <dir> (one `bats-timings-N` subdir per Linux
+#                                       shard, one `bats-worker-timings-N` per worker shard) show every Linux
+#                                       file and every worker-mode file ran exactly once
 #
 # macOS-only tests: a bats file whose first 10 lines contain `# requires: macos` (optionally followed by
 # ` - reason`) is excluded from the Linux shards and run by the single macOS CI job (`run-tests.sh --macos`).
@@ -33,6 +41,7 @@ PLUGIN_DIR="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 TESTS_DIR="${MOTHER_TESTS_DIR:-$PLUGIN_DIR/tests}"
 BROKER_DIR="${MOTHER_BROKER_DIR:-$PLUGIN_DIR/broker}"
 WEIGHTS="$TESTS_DIR/shard-weights.tsv"
+WORKER_LIST="$TESTS_DIR/worker-mode-files.txt"
 QUARANTINE="$TESTS_DIR/quarantine.tsv"
 ALLOWED_SKIPS="$TESTS_DIR/ci-allowed-skips.tsv"
 ISSUE_RE='^https://github\.com/thehammer/mother/issues/[0-9]+$'
@@ -284,6 +293,136 @@ cmd_check() {
     echo "[$matrix]"
 }
 
+# --- worker-mode shards -------------------------------------------------------------------------
+
+cmd_worker_list() {
+    [ -f "$WORKER_LIST" ] || die "missing worker list: $WORKER_LIST"
+    awk '{ sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, "") } $0 != "" && $0 !~ /^#/' "$WORKER_LIST"
+}
+
+cmd_worker_assign() {
+    _need_pos_int "W" "${1:-}"
+    local files
+    files="$(cmd_worker_list)" || exit 1
+    printf '%s\n' "$files" | grep . | _with_weights | _lpt "$1"
+}
+
+cmd_worker_pick() {
+    _need_pos_int "N" "${1:-}"
+    _need_pos_int "W" "${2:-}"
+    [ "$1" -le "$2" ] || die "shard $1 is out of range for $2 shards"
+    local plan
+    plan="$(cmd_worker_assign "$2")" || exit 1
+    printf '%s\n' "$plan" | awk -F'\t' -v n="$1" '$1 == n { print $2 }'
+}
+
+# One error line per problem with the worker list.
+_check_worker_files() { # <files> <assigned plan> <W>
+    local f count=0 c
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        count=$((count + 1))
+        case "$f" in
+            */*) echo "worker-mode-files.txt: '$f' is not a top-level tests/*.bats file" ;;
+            *.bats)
+                if [ ! -f "$TESTS_DIR/$f" ]; then
+                    echo "worker-mode-files.txt: '$f' does not exist"
+                elif _is_macos_only "$f"; then
+                    echo "worker-mode-files.txt: '$f' is tagged '# requires: macos' (worker shards run on Linux)"
+                fi ;;
+            *) echo "worker-mode-files.txt: '$f' is not a top-level tests/*.bats file" ;;
+        esac
+        c="$(printf '%s\n' "$2" | F="$f" awk -F'\t' '$2 == ENVIRON["F"] { n++ } END { print n + 0 }')"
+        [ "$c" -eq 1 ] || echo "worker-mode-files.txt: '$f' is in $c worker shards (want exactly 1)"
+    done <<EOF2
+$1
+EOF2
+    printf '%s\n' "$1" | grep . | LC_ALL=C sort | uniq -d | sed "s/.*/worker-mode-files.txt: '&' is listed twice/"
+    [ "$count" -gt 0 ] || echo "worker-mode-files.txt: no files listed"
+    [ "$3" -le "$count" ] || echo "worker-mode-files.txt: $3 worker shards for $count files would leave a shard empty"
+}
+
+cmd_worker_check() {
+    _need_pos_int "W" "${1:-}"
+    local w="$1" files assigned errors i matrix=""
+    files="$(cmd_worker_list)" || exit 1
+    assigned="$(cmd_worker_assign "$w")" || exit 1
+    errors="$(_check_worker_files "$files" "$assigned" "$w")"
+    if [ -n "$errors" ]; then
+        printf 'test-shards: worker-check failed:\n%s\n' "$errors" >&2
+        exit 1
+    fi
+
+    printf '%s\n' "$assigned" | awk -F'\t' -v m="$w" '
+        { n[$1]++; w[$1] += $3 }
+        END { for (s = 1; s <= m; s++) printf "worker shard %d/%d: %d files, weight %g\n", s, m, n[s], w[s] }' >&2
+    for i in $(seq 1 "$w"); do
+        matrix="$matrix${matrix:+,}$i"
+    done
+    echo "[$matrix]"
+}
+
+# --- verify-ran ---------------------------------------------------------------------------------
+
+# One error line per fault for one set of shards: <dir>/<prefix>-1..K, which together must hold exactly the
+# <expected> files, each once.
+_verify_shard_set() { # <dir> <prefix> <K> <expected files> <set name>
+    local dir="$1" prefix="$2" k="$3" i d n ran=""
+    for i in $(seq 1 "$k"); do
+        if [ -f "$dir/$prefix-$i/timings.tsv" ]; then
+            ran="$ran$(cut -f1 "$dir/$prefix-$i/timings.tsv")
+"
+        else
+            echo "$5 shard timings missing: $prefix-$i/timings.tsv"
+        fi
+    done
+    for d in "$dir/$prefix"-*; do
+        [ -e "$d" ] || continue
+        n="${d##*/"$prefix"-}"
+        case "$n" in
+            ''|0*|*[!0-9]*) echo "unexpected $5 shard directory: ${d##*/}" ;;
+            *) [ "$n" -le "$k" ] || echo "unexpected $5 shard directory: ${d##*/} (expected $k shards)" ;;
+        esac
+    done
+    [ -n "$4" ] || { echo "no $5 files are assigned"; return 0; }
+    { printf '%s\n' "$4" | sed 's/^/E\t/'; printf '%s' "$ran" | sed 's/^/R\t/'; } | awk -F'\t' -v set="$5" '
+        $2 == "" { next }
+        $1 == "E" { want[$2] = 1; next }
+        { got[$2]++ }
+        END {
+            for (f in want) if (!(f in got)) print set " file did not run: " f
+            for (f in got) {
+                if (!(f in want)) print set " shards ran a file that is not assigned to them: " f
+                else if (got[f] > 1) print set " file ran " got[f] " times: " f
+            }
+        }' | LC_ALL=C sort
+}
+
+cmd_verify_ran() {
+    local dir="${1:-}" m="${2:-}" w="${3:-}" linux worker errors d
+    _need_pos_int "M" "$m"
+    _need_pos_int "W" "$w"
+    [ -d "$dir" ] || die "verify-ran: not a directory: '$dir'"
+    linux="$(cmd_linux)"
+    worker="$(cmd_worker_list)" || exit 1
+    errors="$(
+        _verify_shard_set "$dir" bats-timings "$m" "$linux" Linux
+        _verify_shard_set "$dir" bats-worker-timings "$w" "$worker" worker
+        for d in "$dir"/*; do
+            [ -e "$d" ] || continue
+            case "${d##*/}" in
+                bats-timings-*|bats-worker-timings-*) ;;
+                *) echo "unexpected entry in the timings dir: ${d##*/}" ;;
+            esac
+        done
+    )"
+    if [ -n "$errors" ]; then
+        printf '%s\n' "$errors" >&2
+        exit 1
+    fi
+    echo "test-shards: every assigned file ran exactly once ($m Linux shards, $w worker shards)"
+}
+
 usage() { sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 case "${1:-}" in
@@ -295,6 +434,11 @@ case "${1:-}" in
     check)   shift; cmd_check "$@" ;;
     weights) shift; cmd_weights "$@" ;;
     lanes)   shift; cmd_lanes "$@" ;;
+    worker-list)   shift; cmd_worker_list "$@" ;;
+    worker-assign) shift; cmd_worker_assign "$@" ;;
+    worker-pick)   shift; cmd_worker_pick "$@" ;;
+    worker-check)  shift; cmd_worker_check "$@" ;;
+    verify-ran)    shift; cmd_verify_ran "$@" ;;
     -h|--help|help) usage ;;
     *) usage >&2; exit 2 ;;
 esac
