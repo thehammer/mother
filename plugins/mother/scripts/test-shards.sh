@@ -398,8 +398,21 @@ _verify_shard_set() { # <dir> <prefix> <K> <expected files> <set name>
         }' | LC_ALL=C sort
 }
 
+# Anything in the timings dir that belongs to neither shard set (a flattened artifact, say).
+# A function, not inline in $( ): bash 3.2 ends a command substitution at a `case` pattern's `)`.
+_check_stray_entries() { # <dir>
+    local d
+    for d in "$1"/*; do
+        [ -e "$d" ] || continue
+        case "${d##*/}" in
+            bats-timings-*|bats-worker-timings-*) ;;
+            *) echo "unexpected entry in the timings dir: ${d##*/}" ;;
+        esac
+    done
+}
+
 cmd_verify_ran() {
-    local dir="${1:-}" m="${2:-}" w="${3:-}" linux worker errors d
+    local dir="${1:-}" m="${2:-}" w="${3:-}" linux worker errors
     _need_pos_int "M" "$m"
     _need_pos_int "W" "$w"
     [ -d "$dir" ] || die "verify-ran: not a directory: '$dir'"
@@ -408,13 +421,7 @@ cmd_verify_ran() {
     errors="$(
         _verify_shard_set "$dir" bats-timings "$m" "$linux" Linux
         _verify_shard_set "$dir" bats-worker-timings "$w" "$worker" worker
-        for d in "$dir"/*; do
-            [ -e "$d" ] || continue
-            case "${d##*/}" in
-                bats-timings-*|bats-worker-timings-*) ;;
-                *) echo "unexpected entry in the timings dir: ${d##*/}" ;;
-            esac
-        done
+        _check_stray_entries "$dir"
     )"
     if [ -n "$errors" ]; then
         printf '%s\n' "$errors" >&2

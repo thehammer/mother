@@ -1075,6 +1075,22 @@ verify_rejects() {
     verify_accepts
 }
 
+# /bin/bash is 3.2 on macOS, where a parse slip can turn a red verdict into a silent pass.
+@test "verify-ran and ci-ok.sh still fail on a missing file under /bin/bash" {
+    ciok_fixture
+    run /bin/bash "$TS" verify-ran "$TD" 2 2
+    assert_status 0
+    mk_timings bats-worker-timings-2
+    run /bin/bash "$TS" verify-ran "$TD" 2 2
+    assert_status 1
+    assert_output_has "worker file did not run: c.bats"
+    # test-shards.sh is started by its shebang: put /bin/bash first so `env bash` picks it too
+    mkdir -p "$FX/oldbash" && ln -sf /bin/bash "$FX/oldbash/bash"
+    PATH="$FX/oldbash:$PATH" run /bin/bash "$CIOK" "$NJ" "$TD"
+    ciok_is_red
+    assert_output_has c.bats
+}
+
 # ------------------------------------------- 16. run-tests.sh --worker-shard
 
 @test "--worker-shard rejects malformed or out-of-range specs and runs nothing" {
