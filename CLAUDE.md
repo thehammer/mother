@@ -315,6 +315,7 @@ and don't wait for CI before your final result (the required check is the merge 
 ./plugins/mother/scripts/run-tests.sh                  # everything: Go half + all bats; both always run
 ./plugins/mother/scripts/run-tests.sh --go-only        # gofmt, go vet (native + GOOS=darwin), build, go test
 ./plugins/mother/scripts/run-tests.sh --shard 2/5      # what a CI shard runs
+./plugins/mother/scripts/run-tests.sh --worker-shard 2/3  # one worker-mode shard (sets the dispatch mode itself)
 ```
 
 Requires `bats` (`brew install bats-core`) and Go (version in `plugins/mother/broker/.tool-versions`), plus
@@ -344,6 +345,14 @@ the bats result: with no args both halves run and the script prints `go: PASS|FA
   subdirectory (bats would silently skip it). Refresh weights from a CI run:
   `gh run download <run-id> -p 'bats-timings-*' -D /tmp/t && plugins/mother/scripts/test-shards.sh weights /tmp/t`.
   `MOTHER_TEST_LANES=2` runs two file lists concurrently inside a shard.
+  The worker-mode files (`tests/worker-mode-files.txt`) are split the same way, over the same `shard-weights.tsv`, into
+  `WORKER_SHARDS` (workflow env, currently 3) matrix legs (`test-shards.sh worker-assign`; `shard-plan` runs
+  `worker-check`: every entry exists, listed once, not macOS-tagged, no more shards than files). A shard with no
+  files fails. `failover_resume.bats` (about 450 s) is the floor, so more than 3 buys nothing while files stay whole.
+- **`ci-ok` (`scripts/ci-ok.sh`)** fails unless every needed job is `success`, all expected jobs are in `needs`
+  (`EXPECTED_JOBS` in the script; a wiring test in `ci_shards.bats` keeps it equal to the workflow's `needs:`), and
+  `test-shards.sh verify-ran` finds, in the shards' timings artifacts, every Linux file and every worker-mode file
+  exactly once. A new needed job must be added to both lists.
 - **`mkdir` is not an exclusive lock on GitHub runners.** `ubuntu-latest` is Ubuntu 26.04 with uutils coreutils 0.10.0, whose
   `mkdir` reports success to BOTH of two racing callers (measured 1500 of 3000 races; GNU and BSD `mkdir` do not). Every
   `<x>.lockdir` taker goes through `_lock_mkdir` (`lib/state.sh`), which decides the winner by an O_EXCL create of `<dir>/owner`
@@ -1109,7 +1118,8 @@ published as `dispatch_mode` / `dispatch_mode_source` in `runner/effective-confi
 - **Surfaces**: `mother workers [--json]` (name, kind `laptop`, approved classes `personal company phi`, connection, heartbeat age,
   jobs; `coordinator not running (dispatch mode: legacy)` otherwise), `worker: local (lease e<epoch>, hb Ns ago)` and
   `waiting: <reason>` in `mother status <id>`. No job JSON key is added apart from the optional `dispatch_via`.
-- **CI**: the `bats (worker mode)` job runs `tests/worker-mode-files.txt` with `MOTHER_TEST_DISPATCH_MODE=worker`.
+- **CI**: the `bats (worker mode k/3)` jobs (`WORKER_SHARDS` matrix legs, each `run-tests.sh --worker-shard k/3`) run
+  `tests/worker-mode-files.txt` with `MOTHER_TEST_DISPATCH_MODE=worker`.
 - **Legacy is untouched (review fix-ups).** The default path must cost and print what it did before this feature. One stat decides:
   `_worker_path_possible` = mode `worker`, or `runner/leases/` or `runner/dispatch/` exists (`mother add --via-worker` creates the
   latter). Without it `_worker_path_tick`, `_leased_job_ids`, `_job_uses_worker`, `_recover_orphans`'s lease checks and

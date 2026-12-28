@@ -8,6 +8,9 @@
 #                                     GOOS=darwin), go build, go test -count=1 (quarantined tests run separately).
 #   run-tests.sh --shard N/M          what a CI shard runs: rebuild the broker (a failed build fails the shard),
 #                                     then bats over `test-shards.sh pick N M`, one bats process per file.
+#   run-tests.sh --worker-shard N/M   what a worker-mode PR-check shard runs: like --shard, but over
+#                                     `test-shards.sh worker-pick N M` with MOTHER_TEST_DISPATCH_MODE=worker.
+#                                     An empty shard fails, here and with --shard.
 #   run-tests.sh --macos              what the macOS CI job runs: the files tagged `# requires: macos`
 #                                     (`test-shards.sh macos`), same per-file loop as --shard.
 #   run-tests.sh a.bats [b.bats ...]  targeted run: rebuild the broker, run just those files (no Go half).
@@ -327,17 +330,22 @@ mode_go_only() {
     _go_half
 }
 
-mode_shard() { # <N/M>
-    local spec="$1" n m files f paths=()
+_run_shard() { # <flag> <pick subcommand> <N/M>
+    local flag="$1" pick="$2" spec="$3" n m files f paths=()
     case "$spec" in
         [0-9]*/[0-9]*) ;;
-        *) die "--shard wants N/M (e.g. 2/5), got '$spec'" ;;
+        *) die "$flag wants N/M (e.g. 2/5), got '$spec'" ;;
     esac
     n="${spec%%/*}"; m="${spec#*/}"
-    case "$n$m" in *[!0-9]*) die "--shard wants N/M (e.g. 2/5), got '$spec'" ;; esac
-    { [ "$n" -ge 1 ] && [ "$n" -le "$m" ]; } || die "--shard $spec is out of range (need 1 <= N <= M)"
+    case "$n$m" in *[!0-9]*) die "$flag wants N/M (e.g. 2/5), got '$spec'" ;; esac
+    { [ "$n" -ge 1 ] && [ "$n" -le "$m" ]; } || die "$flag $spec is out of range (need 1 <= N <= M)"
     _need_bats || exit 1
-    files="$("$SHARDS_SH" pick "$n" "$m")" || exit 2
+    files="$("$SHARDS_SH" "$pick" "$n" "$m")" || exit 2
+    # a shard that runs nothing must not pass
+    if [ -z "$files" ]; then
+        echo "run-tests: shard $spec has no files" >&2
+        exit 1
+    fi
     if ! _build_broker; then
         echo "run-tests: broker build failed; failing shard $spec (never skipping)" >&2
         exit 1
@@ -350,6 +358,15 @@ mode_shard() { # <N/M>
         echo "shard $spec: FAIL"
         exit 1
     fi
+}
+
+mode_shard() { # <N/M>
+    _run_shard --shard pick "$1"
+}
+
+mode_worker_shard() { # <N/M>
+    export MOTHER_TEST_DISPATCH_MODE=worker
+    _run_shard --worker-shard worker-pick "$1"
 }
 
 mode_macos() {
@@ -416,8 +433,10 @@ main() {
         -h|--help) usage; return 0 ;;
         --go-only) mode_go_only; return $? ;;
         --shard) [ "$#" -ge 2 ] || die "--shard wants N/M"; mode_shard "$2"; return $? ;;
+        --worker-shard) [ "$#" -ge 2 ] || die "--worker-shard wants N/M"; mode_worker_shard "$2"; return $? ;;
         --macos) mode_macos; return $? ;;
         --shard=*) mode_shard "${1#--shard=}"; return $? ;;
+        --worker-shard=*) mode_worker_shard "${1#--worker-shard=}"; return $? ;;
         "") mode_all; return $? ;;
     esac
     for a in "$@"; do

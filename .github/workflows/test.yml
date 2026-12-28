@@ -8,8 +8,9 @@
 #              One job, because hosted macOS concurrency (5) is shared with nostromo's macOS CI   (macos-15)
 #   bats-worker-mode  the curated lifecycle files (tests/worker-mode-files.txt) again, with
 #              MOTHER_TEST_DISPATCH_MODE=worker: every job goes through the coordinator and the local
-#              worker. It passes on Linux, so it runs there                                       (ubuntu)
-#   ci-ok      the ONE required check: green only if all of the above are green                  (ubuntu)
+#              worker. Split into WORKER_SHARDS (3) LPT shards. It passes on Linux, so it runs there (ubuntu)
+#   ci-ok      the ONE required check: green only if all of the above are green, and the shards' timings
+#              show every assigned file ran exactly once (scripts/ci-ok.sh)                       (ubuntu)
 #
 # Not here: the WHOLE suite on macOS runs nightly and on demand in macos-full.yml (not required, never on PRs;
 # failure on main opens/updates an issue labelled `ci-macos`). By hand: `gh workflow run macos-full.yml --ref <branch>`.
@@ -54,6 +55,7 @@ concurrency:
 # it also makes a nested `bats` hang (ci_shards.bats). Hangs are bounded by timeout-minutes instead.
 env:
   SHARDS: 8
+  WORKER_SHARDS: 3
   MOTHER_ROOT: /nonexistent-guard
   MOTHER_TEST_STRICT_SKIPS: "1"
   MOTHER_TEST_LANES: "1"
@@ -85,6 +87,8 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       shards: ${{ steps.plan.outputs.shards }}
+      worker_matrix: ${{ steps.plan.outputs.worker_matrix }}
+      worker_shards: ${{ steps.plan.outputs.worker_shards }}
     steps:
       - uses: actions/checkout@v4
       - name: Coverage guard and matrix
@@ -93,6 +97,9 @@ jobs:
           matrix="$(./plugins/mother/scripts/test-shards.sh check "$SHARDS")"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "shards=$SHARDS" >> "$GITHUB_OUTPUT"
+          worker_matrix="$(./plugins/mother/scripts/test-shards.sh worker-check "$WORKER_SHARDS")"
+          echo "worker_matrix=$worker_matrix" >> "$GITHUB_OUTPUT"
+          echo "worker_shards=$WORKER_SHARDS" >> "$GITHUB_OUTPUT"
 
   # The Linux shards: every test file NOT tagged `# requires: macos`.
   bats:
@@ -134,7 +141,7 @@ jobs:
         with:
           name: bats-timings-${{ matrix.shard }}
           path: ${{ runner.temp }}/bats-out/timings.tsv
-          if-no-files-found: warn
+          if-no-files-found: error
 
   # The macOS set: only the files tagged `# requires: macos` (test-shards.sh macos). ONE job, so the account's
   # shared hosted-macOS concurrency (5, also used by nostromo) is barely touched.
@@ -166,11 +173,17 @@ jobs:
           if-no-files-found: warn
 
   # Cluster P1-5: the same lifecycle tests with MOTHER_DISPATCH_MODE=worker, so jobs run through mother-coord
-  # and mother-worker instead of a forked supervisor. The file list lives in tests/worker-mode-files.txt.
+  # and mother-worker instead of a forked supervisor. The file list lives in tests/worker-mode-files.txt,
+  # split into WORKER_SHARDS shards (test-shards.sh worker-assign).
   bats-worker-mode:
-    name: bats (worker mode)
+    name: bats (worker mode ${{ matrix.shard }}/${{ needs.shard-plan.outputs.worker_shards }})
+    needs: shard-plan
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.shard-plan.outputs.worker_matrix) }}
     env:
       MOTHER_TEST_DISPATCH_MODE: worker
     steps:
@@ -179,14 +192,10 @@ jobs:
       - name: Guard (before)
         run: |
           if [ -e "$HOME/.mother" ] || [ -e "$HOME/.mother-worker" ]; then echo "::error::~/.mother or ~/.mother-worker exists before the run"; exit 1; fi
-      - name: Run the curated lifecycle files in worker mode
-        run: |
-          files=()
-          while IFS= read -r f; do
-            case "$f" in ''|'#'*) continue ;; esac
-            files+=("plugins/mother/tests/$f")
-          done < plugins/mother/tests/worker-mode-files.txt
-          ./plugins/mother/scripts/run-tests.sh "${files[@]}"
+      - name: Run worker shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: ./plugins/mother/scripts/run-tests.sh --worker-shard "$SHARD/$WORKER_SHARDS"
       - name: Guard (after)
         if: always()
         run: |
@@ -199,9 +208,17 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bats-worker-mode
+          name: bats-worker-mode-${{ matrix.shard }}
           path: ${{ runner.temp }}/bats-out
           if-no-files-found: warn
+      # Not `bats-timings-*`: test-shards.sh weights merges that glob and must stay forked-mode only.
+      - name: Upload shard timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bats-worker-timings-${{ matrix.shard }}
+          path: ${{ runner.temp }}/bats-out/timings.tsv
+          if-no-files-found: error
 
   ci-ok:
     name: ci-ok
@@ -209,14 +226,15 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: All required jobs succeeded
+      - uses: actions/checkout@v4
+      # A missing artifact is judged by ci-ok.sh, which fails on it unless a job is already red.
+      - name: Download shard timings
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: bats-*timings-*
+          path: ${{ runner.temp }}/timings
+      - name: All required jobs succeeded and every file ran
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: |
-          echo "$NEEDS" | jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"' > results.md
-          { echo "| job | result |"; echo "|---|---|"; cat results.md; } >> "$GITHUB_STEP_SUMMARY"
-          bad="$(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"')"
-          if [ -n "$bad" ]; then
-            echo "::error::not green: $bad"
-            exit 1
-          fi
+        run: ./plugins/mother/scripts/ci-ok.sh NEEDS "$RUNNER_TEMP/timings"
