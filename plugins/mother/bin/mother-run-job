@@ -590,6 +590,14 @@ _local_deliverable_snapshot() {
     local n
     n=$(cd "$work_dir" && git rev-list --count "$(_diff_base)..$tip_ref" 2>/dev/null)
     case "${n:-}" in ''|*[!0-9]*) return 0 ;; esac
+    # Commits on the job's own branch ref count too, even if the worker left HEAD elsewhere.
+    if [ "$tip_ref" != "refs/heads/$branch" ] \
+        && (cd "$work_dir" && git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null 2>&1); then
+        local nb
+        nb=$(cd "$work_dir" && git rev-list --count "$(_diff_base)..refs/heads/$branch" 2>/dev/null)
+        case "${nb:-}" in ''|*[!0-9]*) return 0 ;; esac
+        [ "$nb" -le "$n" ] || n="$nb"
+    fi
     local porcelain
     porcelain=$(cd "$work_dir" && git status --porcelain 2>/dev/null) || return 0
     _ld_commits_ahead="$n"
@@ -631,6 +639,13 @@ _verify_local_deliverable_or_fail() {
             reason: "local_deliverable_no_result",
             result_subtype: $st,
             note: "deliverable: local job ended without a final result event reporting success; the work is not assumed finished"}')"
+        return 1
+    fi
+    # A PR means something was pushed: not a local deliverable, whatever the tree looks like.
+    if [ -n "${pr_url:-}" ]; then
+        _transition failed "$(jq -nc --arg pr "$pr_url" --arg b "$branch" '{
+            reason: "local_deliverable_touched_repo", pr_url: $pr, branch: $b,
+            note: "deliverable: local job has a PR; it must leave the repo and its remote untouched"}')"
         return 1
     fi
     _local_deliverable_snapshot

@@ -266,6 +266,30 @@ _ld_load() {
     [ "$(jq -r 'select(.kind=="failed") | .detail.local_commits_ahead_of_base' "$EVENTS_DIR/ld-commit.jsonl")" -gt 0 ]
 }
 
+@test "deliverable_local: a captured pr_url fails local_deliverable_touched_repo even with a clean tree" {
+    _ld_load
+    _ld_local_job "ld-haspr"
+    _ld_log "$_LD_OK"
+    pr_url="https://github.com/Carefeed/test/pull/7"
+
+    run _verify_artifact_or_fail
+    [ "$status" -eq 1 ]
+    assert_job_field "ld-haspr" '.state' "failed"
+    [ "$(_ld_failed_reason ld-haspr)" = "local_deliverable_touched_repo" ]
+}
+
+@test "deliverable_local: a commit on the job branch ref fails even when HEAD was left elsewhere" {
+    _ld_load
+    _ld_local_job "ld-elsewhere"
+    git -C "$wt_dir" commit -q --allow-empty -m "should not have committed"
+    git -C "$wt_dir" checkout -q --detach main
+    _ld_log "$_LD_OK"
+
+    run _verify_artifact_or_fail
+    [ "$status" -eq 1 ]
+    [ "$(_ld_failed_reason ld-elsewhere)" = "local_deliverable_touched_repo" ]
+}
+
 @test "deliverable_local: no result event at all fails local_deliverable_no_result" {
     _ld_load
     _ld_local_job "ld-nores"
