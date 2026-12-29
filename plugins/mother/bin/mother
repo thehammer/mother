@@ -294,12 +294,19 @@ PYEOF
 # _verify_local_deliverable_or_fail in mother-run-job).
 _parse_deliverable() {
     local plan_file="$1"
-    python3 - "$plan_file" <<'PYEOF' 2>/dev/null || echo "pr"
+    # Fail closed: a plan that mentions `deliverable:` but cannot be parsed (no
+    # python3, no PyYAML, a YAML error) must not silently become a PR job, which
+    # would re-run finished local work on a no-PR outcome.
+    local fallback="pr"
+    if grep -Eq '^[[:space:]]*deliverable:' "$plan_file" 2>/dev/null; then
+        fallback="invalid:unparsed"
+    fi
+    python3 - "$plan_file" "$fallback" <<'PYEOF' 2>/dev/null || echo "$fallback"
 import sys, re
 try:
     import yaml
 except ImportError:
-    print("pr"); sys.exit(0)
+    print(sys.argv[2]); sys.exit(0)
 
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     content = f.read()
