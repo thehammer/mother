@@ -968,6 +968,8 @@ coord_apply_finalize() {
     pr_url=$(printf '%s' "$claims" | jq -r '.pr_url // empty')
     [ -n "$pr_url" ] || pr_url=$(jq -r '.pr_url // empty' "$jf")
     no_pr=$(jq -r '.no_pr // false' "$jf")
+    # A local deliverable has no remote artefact either (its supervisor verified a clean tree, no commits).
+    [ "$(jq -r '.deliverable // "pr"' "$jf")" != "local" ] || no_pr=true
     _CA_FINAL=""
     declare -F mother_remote_contains_commit >/dev/null || [ ! -r "$MOTHER_LIB_DIR/prdetect.sh" ] \
         || source "$MOTHER_LIB_DIR/prdetect.sh"

@@ -264,6 +264,44 @@ Archie writes this block automatically for you. The model/effort is wired
 through to the `claude --model <m>` flag and the `MOTHER_EFFORT` env var that
 workers receive. Escalation overrides the block (see below).
 
+### Plans with no PR: `no_pr` and `deliverable: local`
+
+Two optional keys in the same YAML block (siblings of `suggested_config`, not inside it) cover plans that
+open no PR. Plans without either key behave exactly as before.
+
+```yaml
+no_pr: true            # commits stay on the branch, never pushed: needs >= 1 commit ahead of the base
+deliverable: local     # no commit, no push, no PR: the product lives OUTSIDE the repo
+```
+
+`deliverable: local` is for rendered music and art packs, research reports, data under an application-support
+folder: the plan tells the worker to leave the repo alone. `mother add` accepts `pr` (the default) and `local`,
+rejects any other value, and rejects `deliverable: local` together with `no_pr: true` (they are opposites: one
+requires commits, the other forbids them) or with a pipeline plan. At the end of the run Mother requires:
+
+- a final result event that reports success (`subtype: success`, no `is_error`, no `api_error_status`), and
+- a repo left untouched: a clean `git status` and no commits ahead of the base.
+
+Then the job is `succeeded` with no PR; the `local_deliverable` event (and the `succeeded` event) carry the
+worker's final summary, so the origin focus's notice says it succeeded. A dirty tree or commits ahead fail it
+`local_deliverable_touched_repo`; a missing or unsuccessful final result fails it `local_deliverable_no_result`;
+an unreadable repo state fails it `local_deliverable_check_indeterminate`. Gates and the review wave do not run
+for local jobs (there is no code change to judge); worktree teardown proceeds (`proceed:local_deliverable`) and a
+`--depends-on` dependent treats a succeeded local job as satisfied.
+
+**What is and is not retried.** A local job's work is invisible to git, so Mother never reconciles or escalates
+it on a "nothing reached origin" signal: `no_pr_no_push`, `nonzero_exit_after_result`, `no_commits_on_branch`
+and the three `local_deliverable_*` reasons are held (`awaiting` / `operator_hold`, with `mother resume`,
+`mother retry`, `mother cancel` spelled out), never re-run on their own. Failures that mean the worker did not
+finish keep the normal policy: a nonzero exit with no result or `max_turns` escalates a tier and re-runs from
+scratch, rate limits back off, infra hiccups retry once.
+
+**Adherence review** still runs for local jobs. With no diff, Archie judges the worker's final result and the
+artefacts the plan names (read-only inspection on disk). A failed review never auto-starts a rework (that would
+re-run the whole job): the job goes to `awaiting` / `adherence_blocked` with the notes as its question and an
+`awaiting_input` event (`notes`, `summary`). Run `mother resume <id> "<what to fix>"` to rework, or
+`mother cancel <id>` to accept the result.
+
 ### Failure-tier escalation
 
 When a job fails, the daemon auto-escalates it (if enabled) up a fixed ladder:

@@ -550,6 +550,126 @@ _validate_and_clear_pr_url() {
 # after having transitioned to failed itself, in which case the caller
 # must NOT also transition.
 
+# ---------------------------------------------------------------------------
+# deliverable: local — plans whose product lives OUTSIDE the repo (rendered
+# packs, reports, data under the user's application-support folder). The repo
+# must be left untouched: no commit, no push, no PR. Success is therefore
+# "the worker's final result reports success AND the worktree is clean with no
+# commits ahead of the base", never the push/PR contract below. These helpers
+# only reference globals (job_file, branch, base_ref, isolation, work_dir,
+# log_path, log_offset_at_spawn) and helpers (_transition, _append_event,
+# _diff_base) resolved at CALL time, so they are defined here, before
+# _verify_artifact_or_fail, for the same SOURCE_ONLY bats-visibility reason.
+# ---------------------------------------------------------------------------
+
+_job_is_local_deliverable() {
+    [ "$(jq -r '.deliverable // "pr"' "$job_file" 2>/dev/null)" = "local" ]
+}
+
+# _local_deliverable_snapshot — records what the worker left in the repo:
+# _ld_state (ok|indeterminate), _ld_commits_ahead, _ld_uncommitted and
+# _ld_sample (up to 10 porcelain paths). Idempotent per run (_ld_snapshot_done):
+# _run_post_run_checks takes it BEFORE the main-dir restore (while HEAD is still
+# the job branch and the operator's stashed changes are still stashed), and the
+# verifier takes it lazily when nothing did (unit tests).
+_local_deliverable_snapshot() {
+    [ "${_ld_snapshot_done:-0}" != "1" ] || return 0
+    _ld_snapshot_done=1
+    _ld_state=indeterminate; _ld_commits_ahead=""; _ld_uncommitted=0; _ld_sample=""
+    [ -n "${work_dir:-}" ] && [ -d "$work_dir" ] \
+        && (cd "$work_dir" && git rev-parse --is-inside-work-tree >/dev/null 2>&1) || return 0
+
+    local tip_ref="HEAD"
+    if [ "$isolation" != "worktree" ]; then
+        local cur; cur=$(cd "$work_dir" && git rev-parse --abbrev-ref HEAD 2>/dev/null) || cur=""
+        if [ "$cur" != "$branch" ]; then
+            (cd "$work_dir" && git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null 2>&1) || return 0
+            tip_ref="refs/heads/$branch"
+        fi
+    fi
+    local n
+    n=$(cd "$work_dir" && git rev-list --count "$(_diff_base)..$tip_ref" 2>/dev/null)
+    case "${n:-}" in ''|*[!0-9]*) return 0 ;; esac
+    # Commits on the job's own branch ref count too, even if the worker left HEAD elsewhere.
+    if [ "$tip_ref" != "refs/heads/$branch" ] \
+        && (cd "$work_dir" && git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null 2>&1); then
+        local nb
+        nb=$(cd "$work_dir" && git rev-list --count "$(_diff_base)..refs/heads/$branch" 2>/dev/null)
+        case "${nb:-}" in ''|*[!0-9]*) return 0 ;; esac
+        [ "$nb" -le "$n" ] || n="$nb"
+    fi
+    local porcelain
+    porcelain=$(cd "$work_dir" && git status --porcelain 2>/dev/null) || return 0
+    _ld_commits_ahead="$n"
+    if [ -n "$porcelain" ]; then
+        _ld_uncommitted=$(printf '%s\n' "$porcelain" | wc -l | tr -d ' ')
+        _ld_sample=$(printf '%s\n' "$porcelain" | head -10 | cut -c1-200)
+    fi
+    _ld_state=ok
+}
+
+# _local_deliverable_result — prints the final result event of THIS run as one
+# JSON object ({subtype, is_error, api_error_status, result}); nothing when the
+# run produced none.
+_local_deliverable_result() {
+    [ -f "${log_path:-}" ] || return 0
+    tail -c "+$(( ${log_offset_at_spawn:-0} + 1 ))" "$log_path" 2>/dev/null \
+        | grep -E '"type"[[:space:]]*:[[:space:]]*"result"' \
+        | jq -Rc 'fromjson? | select(type == "object" and .type == "result")
+                  | {subtype: (.subtype // null), is_error: (.is_error // false),
+                     api_error_status: (.api_error_status // null), result: (.result // "")}' 2>/dev/null \
+        | tail -n 1
+}
+
+# _verify_local_deliverable_or_fail — the deliverable:local counterpart to
+# _verify_artifact_or_fail's push/PR checks. Returns 0 (after emitting a
+# `local_deliverable` event carrying the worker's final summary and setting
+# _ld_summary for the succeeded transition) or 1 after having transitioned to
+# failed itself. Failure reasons, none of which is ever escalated or reconciled
+# (lib/failure-route.sh: all `hold`):
+#   local_deliverable_touched_repo   a dirty tree or commits ahead of the base
+#   local_deliverable_no_result      no final result event reporting success
+#   local_deliverable_check_indeterminate  the repo state could not be read
+_verify_local_deliverable_or_fail() {
+    _ld_summary=""
+    local res; res=$(_local_deliverable_result)
+    if [ -z "$res" ] || ! printf '%s' "$res" | jq -e \
+            '.subtype == "success" and (.is_error | not) and (.api_error_status == null)' >/dev/null 2>&1; then
+        _transition failed "$(jq -nc --arg st "$(printf '%s' "${res:-null}" | jq -r '.subtype // "none"' 2>/dev/null)" '{
+            reason: "local_deliverable_no_result",
+            result_subtype: $st,
+            note: "deliverable: local job ended without a final result event reporting success; the work is not assumed finished"}')"
+        return 1
+    fi
+    # A PR means something was pushed: not a local deliverable, whatever the tree looks like.
+    if [ -n "${pr_url:-}" ]; then
+        _transition failed "$(jq -nc --arg pr "$pr_url" --arg b "$branch" '{
+            reason: "local_deliverable_touched_repo", pr_url: $pr, branch: $b,
+            note: "deliverable: local job has a PR; it must leave the repo and its remote untouched"}')"
+        return 1
+    fi
+    _local_deliverable_snapshot
+    if [ "$_ld_state" != "ok" ]; then
+        _transition failed "$(jq -nc --arg b "$branch" --arg iso "$isolation" '{
+            reason: "local_deliverable_check_indeterminate", branch: $b, isolation: $iso,
+            note: "could not read the repo state of a deliverable: local job; failing closed rather than guessing it left the repo untouched"}')"
+        return 1
+    fi
+    if [ "$_ld_commits_ahead" -gt 0 ] || [ "$_ld_uncommitted" -gt 0 ]; then
+        _transition failed "$(jq -nc --arg b "$branch" --arg base "$base_ref" \
+            --argjson c "$_ld_commits_ahead" --argjson u "$_ld_uncommitted" --arg sample "$_ld_sample" '{
+            reason: "local_deliverable_touched_repo", branch: $b, base_ref: $base,
+            local_commits_ahead_of_base: $c, uncommitted_files: $u,
+            changed_paths_sample: ($sample | split("\n") | map(select(length > 0))),
+            note: "deliverable: local job must leave the repo untouched (clean tree, no commits ahead of base)"}')"
+        return 1
+    fi
+    _ld_summary=$(printf '%s' "$res" | jq -r '.result // ""' | tr -s '[:space:]' ' ' | cut -c1-1000)
+    _append_event "local_deliverable" "$(jq -nc --arg s "$_ld_summary" --arg b "$branch" \
+        '{summary: $s, branch: $b, commits_ahead: 0, uncommitted_files: 0}')"
+    return 0
+}
+
 # _verify_no_pr_commits_or_fail — the no_pr:true counterpart to the push/PR
 # checks in _verify_artifact_or_fail below. A no_pr job opts out of "the
 # branch must be on origin", but must still prove it actually did something:
@@ -1952,6 +2072,12 @@ _run_review_wave() {
 # when one applies. Runs before the sandbox stop and the main-dir restore.
 _run_post_run_checks() {
     _ckpt_final post_run_checks
+    # deliverable: local: what the worker left in the repo is read now, while HEAD is still the job branch (before
+    # the main-dir restore). Gates and the review wave judge a code change; there is none to judge.
+    if _job_is_local_deliverable; then
+        _local_deliverable_snapshot
+        return 0
+    fi
     _pr_ready_reason=""
     _run_gates
     case "$_gates_outcome" in held|stopped) return 0 ;; esac
@@ -2109,6 +2235,12 @@ HLO_EOF
 }
 
 _verify_artifact_or_fail() {
+    # deliverable: local — no commit, no push, no PR; the repo must be untouched.
+    if _job_is_local_deliverable; then
+        _verify_local_deliverable_or_fail
+        return $?
+    fi
+
     # Plans with no_pr:true opt out of the push/PR contract below, but the
     # commits-on-branch contract is enforced, not skipped — see
     # _verify_no_pr_commits_or_fail above.
@@ -4672,7 +4804,8 @@ elif [ -n "$reaped_reason" ]; then
             :
         elif _verify_artifact_or_fail; then
             _append_metrics "succeeded" "$(jq -nc --arg reason "$reaped_reason" '{reaped: $reason}')"
-            _transition succeeded "$(jq -nc --arg pr "$pr_url" --arg reason "$reaped_reason" '{pr_url: $pr, reaped: $reason}')"
+            _transition succeeded "$(jq -nc --arg pr "$pr_url" --arg reason "$reaped_reason" --arg sum "${_ld_summary:-}" \
+                '{pr_url: $pr, reaped: $reason} + (if $sum != "" then {summary: $sum, deliverable: "local"} else {} end)')"
         else
             _append_metrics "failed" "$(jq -nc --arg reason "$reaped_reason" '{reaped: $reason}')"
         fi
@@ -4690,7 +4823,8 @@ elif [ "$exit_code" = "0" ]; then
         :
     elif _verify_artifact_or_fail; then
         _append_metrics "succeeded" '{}'
-        _transition succeeded "$(jq -nc --arg pr "$pr_url" '{pr_url: $pr}')"
+        _transition succeeded "$(jq -nc --arg pr "$pr_url" --arg sum "${_ld_summary:-}" \
+            '{pr_url: $pr} + (if $sum != "" then {summary: $sum, deliverable: "local"} else {} end)')"
     else
         # _verify_artifact_or_fail already transitioned to failed.
         _append_metrics "failed" '{}'

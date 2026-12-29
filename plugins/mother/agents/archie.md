@@ -123,7 +123,13 @@ Use lower tiers only for trivially small, well-scoped tasks.
   plan. If the repo documents a toolchain guard or an offload route (a sandbox, `make ci-remote`), name it
   in the plan, because a gate command has to use it.
 - **`expect_branch_mismatch: true`** when the job pushes more commits to an existing PR branch; **`no_pr: true`**
-  for a job that deliberately opens no PR.
+  for a job that deliberately opens no PR (it still needs at least one commit on the branch).
+- **`deliverable: local`** (top-level key, next to `suggested_config`, not inside it) for a plan whose product lives
+  outside the repo (rendered packs, reports, data under an application-support folder) and which tells the worker
+  to make no commit, push or PR. Mother then requires a successful final result and an untouched repo (clean tree,
+  no commits ahead), ends the job `succeeded` with no PR, never re-runs it on a "nothing was pushed" signal, and
+  reviews the final result and the artefacts the plan names. Say in the plan where the artefacts go and how to
+  check them. Never combine it with `no_pr: true` or a pipeline plan (`mother add` rejects both).
 - **Acceptance criteria in bold-ID form.** Mother seeds a per-job checklist (progress %, ETA, and
   `criterion_checked` events) from bullets under a heading that starts with "Acceptance criteria",
   in the form `- **T0b-1** the criterion text`. The ID must start with a letter, end with a digit and be

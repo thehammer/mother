@@ -1459,6 +1459,8 @@ _dep_gate() {
     no_pr=$(jq -r '.no_pr // false' "$rec" 2>/dev/null)
     [ "$no_pr" = "true" ] && { echo "satisfied"; return 0; }
     pr_url=$(jq -r '.pr_url // ""' "$rec" 2>/dev/null)
+    # A local deliverable has no PR by design (a PR on one means it was not verified as local: normal rules apply).
+    [ -n "$pr_url" ] || [ "$(jq -r '.deliverable // "pr"' "$rec" 2>/dev/null)" != "local" ] || { echo "satisfied"; return 0; }
     [ -n "$pr_url" ] || { echo "blocked:dep_no_pr_url"; return 0; }
 
     case "$(_dep_pr_merge_state "$pr_url")" in

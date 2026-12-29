@@ -2702,6 +2702,9 @@ _auto_escalate_failed() {
         fi
 
         # ---- legacy path (unchanged) ----
+        # A deliverable:local job is never reconciled or escalated by the legacy path: its work is invisible to git,
+        # so a re-run would redo finished local work. (Routed failures hold; see mother_failure_class.)
+        [ "$(jq -r '.deliverable // "pr"' "$f" 2>/dev/null)" != "local" ] || continue
         [ "$MOTHER_ESCALATION_ENABLED" = "1" ] || continue
         esc_count=$(jq -r '.escalation_count // 0' "$f" 2>/dev/null)
         [ "$esc_count" -lt 2 ] || continue
@@ -2851,7 +2854,8 @@ _run_adherence_pending() {
         state=$(jq -r '.state // ""' "$f" 2>/dev/null) || continue
         [ "$state" = "succeeded" ] || continue
         pr=$(jq -r '.pr_url // empty' "$f" 2>/dev/null)
-        [ -n "$pr" ] || continue
+        # A deliverable:local job has no PR by design; it is reviewed against its final result and named artefacts.
+        [ -n "$pr" ] || [ "$(jq -r '.deliverable // "pr"' "$f" 2>/dev/null)" = "local" ] || continue
         adherence_pending=$(jq -r '.adherence_pending // empty' "$f" 2>/dev/null)
         adherence_attempts=$(jq -r '.adherence_attempts // 0' "$f" 2>/dev/null)
         adherence_status=$(jq -r '.adherence_status // empty' "$f" 2>/dev/null)

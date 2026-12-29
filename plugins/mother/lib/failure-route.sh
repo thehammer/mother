@@ -19,7 +19,20 @@
 # MOTHER_BACKOFF_ENABLED=0 maps rate_limited / api_overloaded / billing /
 # auth_error to `escalate` again (the pre-backoff routing).
 
+# mother_failure_class <reason> [deliverable]
+# <deliverable> is the job's `.deliverable` (`local` = a plan whose product lives outside the repo, with no commit,
+# push or PR). A local job's work is by design invisible to git, so a failure that says "the worker finished" (the
+# local_deliverable_* checks, a nonzero exit after a successful result) or "nothing reached origin" (no_pr_no_push)
+# must never reconcile or escalate: a re-run would redo finished local work. Those hold for the operator. Failures
+# that mean the worker did NOT finish (a nonzero exit with no result, max_turns, a context overflow, infra errors)
+# keep the ordinary policy, which re-runs the job (escalate / retry_once / backoff).
 mother_failure_class() {
+    if [ "${2:-}" = "local" ]; then
+        case "${1:-}" in
+            no_pr_no_push|nonzero_exit_after_result|no_commits_on_branch|local_deliverable_*)
+                echo "hold"; return 0 ;;
+        esac
+    fi
     case "${1:-}" in
         rate_limited|api_overloaded|billing|auth_error)
             if [ "${MOTHER_BACKOFF_ENABLED:-1}" = "0" ]; then
@@ -96,6 +109,25 @@ Job $id ended with a PR (${pr:-none}) but its final commit is not on the remote 
 Options:
   mother resume $id "push the commit in the worktree (resolve whatever rejected the push)"
   mother reconcile $id                    (only once the final commit is on origin's branch; reconcile re-checks that)
+  mother cancel $id
+EOF
+            ;;
+        local_deliverable_touched_repo)
+            cat <<EOF
+Job $id is a 'deliverable: local' job: its work lives outside the repo, which must be left untouched. The run finished, but the repo was changed: $commits commit(s) ahead of base, $unc uncommitted file(s). Mother is holding it instead of re-running it (a re-run would redo the finished local work).
+Worktree: $work_dir
+Options:
+  mother resume $id "<instructions, e.g. revert the repo changes in the worktree: git checkout . && git clean -fd, and drop any commits>"
+  mother cancel $id        (if the local artefacts are fine and the repo changes are not wanted; clean the worktree yourself)
+EOF
+            ;;
+        local_deliverable_no_result|local_deliverable_check_indeterminate|no_pr_no_push|nonzero_exit_after_result)
+            cat <<EOF
+Job $id is a 'deliverable: local' job (no commit, no push, no PR) and ended '$reason'. Mother is holding it instead of reconciling or escalating, because a re-run would redo local work that may already be finished. Check the artefacts the plan names first.
+Worktree: $work_dir
+Options:
+  mother resume $id "<instructions, e.g. confirm the artefacts exist, finish what is missing, and end with a success result>"
+  mother retry $id         (start over from scratch; only if the local work is not finished)
   mother cancel $id
 EOF
             ;;
