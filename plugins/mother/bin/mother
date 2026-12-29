@@ -285,6 +285,41 @@ print("false")
 PYEOF
 }
 
+# _parse_deliverable <plan_file>
+# Prints the plan's `deliverable:` value (same yaml block as suggested_config):
+# "pr" when absent (the default), else the value as written, lowercased
+# strings only; anything that is not a plain string prints `invalid:<value>`.
+# cmd_add accepts `pr` and `local` and rejects the rest. `local` plans produce
+# artefacts outside the repo: no commit, no push, no PR (see
+# _verify_local_deliverable_or_fail in mother-run-job).
+_parse_deliverable() {
+    local plan_file="$1"
+    python3 - "$plan_file" <<'PYEOF' 2>/dev/null || echo "pr"
+import sys, re
+try:
+    import yaml
+except ImportError:
+    print("pr"); sys.exit(0)
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    content = f.read()
+
+blocks = re.findall(r'```yaml\n(.*?)```', content, re.DOTALL)
+for block in blocks:
+    if 'suggested_config' in block:
+        data = yaml.safe_load(block.strip()) or {}
+        if "deliverable" not in data:
+            print("pr"); sys.exit(0)
+        v = data["deliverable"]
+        if isinstance(v, str) and v in ("pr", "local"):
+            print(v)
+        else:
+            print("invalid:%s" % (v,))
+        sys.exit(0)
+print("pr")
+PYEOF
+}
+
 # _parse_plan_gates_max_attempts <plan_file>
 # Prints the plan's optional `gates: {max_attempts: N}` (same yaml block as
 # suggested_config), or nothing when absent. A present-but-invalid value prints
@@ -791,6 +826,18 @@ $(_crew_error_lines "$repo" "$crew_json")" ;;
     local no_pr_flag
     no_pr_flag=$(_parse_no_pr "$plan_file")
 
+    # deliverable: pr (default) | local. `local` = artefacts outside the repo, no commit/push/PR.
+    local deliverable_val
+    deliverable_val=$(_parse_deliverable "$plan_file")
+    case "$deliverable_val" in
+        pr|local) ;;
+        invalid:*) _die "add: deliverable must be 'pr' or 'local' (got '${deliverable_val#invalid:}')" ;;
+        *)         _die "add: could not read deliverable from the plan" ;;
+    esac
+    if [ "$deliverable_val" = "local" ] && [ "$no_pr_flag" = "true" ]; then
+        _die "add: deliverable: local cannot be combined with no_pr: true (no_pr requires commits on the branch; a local deliverable requires none)"
+    fi
+
     # expect_branch_mismatch: true from either --expect-branch-mismatch or the
     # plan's suggested_config block (either source sets the job field).
     local expect_branch_mismatch_from_plan expect_branch_mismatch_flag_str
@@ -820,6 +867,9 @@ $(_crew_error_lines "$repo" "$crew_json")" ;;
         local pipeline_enabled
         pipeline_enabled=$(printf '%s' "$pipeline_config_json" | jq -r '.enabled // false')
         [ "$pipeline_enabled" = "true" ] && is_pipeline=1
+    fi
+    if [ "$deliverable_val" = "local" ] && [ "$is_pipeline" -eq 1 ]; then
+        _die "add: deliverable: local cannot be combined with a pipeline plan (pipeline phases hand off through commits)"
     fi
 
     local cost_model
@@ -903,6 +953,7 @@ $(_crew_error_lines "$repo" "$crew_json")" ;;
         --arg created_at "$(_iso_now)" \
         --argjson suggested_config "$suggested_config_json" \
         --argjson no_pr "$no_pr_json" \
+        --arg deliverable "$deliverable_val" \
         --argjson expect_branch_mismatch "$expect_branch_mismatch_flag_str" \
         --argjson via_worker "$via_worker_json" \
         --arg cost_model "$cost_model" \
@@ -934,7 +985,8 @@ $(_crew_error_lines "$repo" "$crew_json")" ;;
             current_tier: "tier_0",
             escalation_count: 0,
             adherence_attempts: 0
-        } + (if $via_worker then {dispatch_via: "worker"} else {} end)')
+        } + (if $via_worker then {dispatch_via: "worker"} else {} end)
+          + (if $deliverable == "local" then {deliverable: "local"} else {} end)')
     # Acceptance-criteria checklist (HC-10). The source is fixed here for life.
     mother_criteria_seed "$id" "$plan_file" || _die "could not seed checklist for $id"
     job_json=$(printf '%s' "$job_json" | jq '. + {criteria_source: "checklist"}')
@@ -3156,7 +3208,7 @@ cmd_route_failure() {
 
     local reason; reason=$(jq -r '.failure_reason // empty' "$job_file")
     [ -n "$reason" ] || reason="unspecified"
-    local class; class=$(mother_failure_class "$reason")
+    local class; class=$(mother_failure_class "$reason" "$(jq -r '.deliverable // "pr"' "$job_file")")
     local detail; detail=$(_rf_last_failed_detail "$id")
 
     case "$class" in
@@ -3961,8 +4013,13 @@ cmd_adherence_review() {
     fi
 
     local pr_url; pr_url=$(jq -r '.pr_url // empty' "$job_file")
+    # deliverable: local has no PR and no diff: the reviewer judges the worker's final result and the artefacts the
+    # plan names. Never a wave reviewer (no code change to gate).
+    local is_local=0
+    [ "$(jq -r '.deliverable // "pr"' "$job_file")" = "local" ] && is_local=1
+    [ "$is_local" -eq 0 ] || [ "$pre_ready" -eq 0 ] || _die "adherence-review: --pre-ready does not apply to deliverable: local jobs"
     # A pre-ready review reads the local diff, so a no_pr job needs no PR.
-    if [ -z "$pr_url" ] && { [ "$pre_ready" -eq 0 ] || [ "$(jq -r '.no_pr // false' "$job_file")" != "true" ]; }; then
+    if [ -z "$pr_url" ] && [ "$is_local" -eq 0 ] && { [ "$pre_ready" -eq 0 ] || [ "$(jq -r '.no_pr // false' "$job_file")" != "true" ]; }; then
         _die "adherence-review: job $id has no pr_url"
     fi
 
@@ -3987,7 +4044,15 @@ cmd_adherence_review() {
         pre_mb=$(git -C "${pre_work_dir:-.}" merge-base "$pre_base" HEAD 2>/dev/null) || pre_mb=""
         [ -n "$pre_mb" ] && pr_diff=$(git -C "$pre_work_dir" diff "$pre_mb" HEAD 2>/dev/null)
     fi
-    if [ -n "$pr_url" ]; then
+    local local_result_section=""
+    if [ "$is_local" -eq 1 ]; then
+        local final_text
+        final_text=$(_extract_transcript_result_text "$(jq -r '.log_path // empty' "$job_file")" 2>/dev/null | head -c 8000)
+        pr_diff="(no diff: deliverable: local job. The repo was verified untouched; the product is outside it.)"
+        pr_checks="(no PR: deliverable: local job)"
+        pr_comments="(no PR: deliverable: local job)"
+        local_result_section=$(printf '## Deliverable: local\n\nThis job produces artefacts OUTSIDE the repository (no commit, no push, no PR). There is no diff to review. Judge whether the worker'"'"'s final result and the artefacts the plan names (inspect them on disk with read-only commands; never modify them) satisfy the plan'"'"'s acceptance criteria and honor its out-of-scope limits.\n\n### Worker final result\n\n```\n%s\n```\n' "$final_text")
+    elif [ -n "$pr_url" ]; then
         # Every gh call is bounded; a timeout makes the review inconclusive
         # (rc 2), never a pass or fail verdict.
         local _gh_out _gh_rc
@@ -4050,6 +4115,7 @@ cmd_adherence_review() {
         "$pr_checks" \
         "$pr_comments")
     [ -z "$gate_results_section" ] || review_prompt=$(printf '%s\n\n%s\n' "$review_prompt" "$gate_results_section")
+    [ -z "$local_result_section" ] || review_prompt=$(printf '%s\n\n%s\n' "$review_prompt" "$local_result_section")
 
     # Invoke Archie for the review.
     # Apply posture bias: conservative posture clamps to sonnet; all others
@@ -4170,6 +4236,36 @@ cmd_adherence_review() {
         return 0
     else
         # fail
+        # A local deliverable's rework would re-run the whole job (finished local work and all), so it is never
+        # started automatically, not even on a first failure: the job goes to awaiting with the notes and the
+        # operator chooses (mother resume with instructions, or cancel).
+        if [ "$is_local" -eq 1 ]; then
+            adherence_status="blocked_for_human"
+            local local_q
+            local_q=$(printf "Adherence review FAILED for local-deliverable job %s (no PR; the work lives outside the repo). Mother did not start a rework automatically, because a re-run would redo finished local work.\n\nReview notes:\n%s\n\nOptions:\n  mother resume %s \"<what to fix, e.g. the review notes>\"   (a worker continues in the same worktree)\n  mother cancel %s                                            (accept the result as is)" "$id" "$notes" "$id" "$id")
+            if ! _job_update "$id" \
+                'if .state != "succeeded" then . else
+                 .adherence_status = $status | .adherence_notes = $notes | .adherence_attempts = $attempts | .adherence_pending = false
+                 | .activity = "adherence_blocked" | .state = "awaiting" | .paused_at = $now | .paused_reason = "adherence_blocked"
+                 | .question = $q | .pending_answer = null end' \
+                --arg status "$adherence_status" --arg notes "$notes" --argjson attempts "$new_attempts" --arg now "$(_iso_now)" --arg q "$local_q"; then
+                echo "mother: adherence-review: failed to record block for $id" >&2
+                return 2
+            fi
+            if [ "$(jq -r '.adherence_status // ""' "$(_job_path "$id")" 2>/dev/null)" != "blocked_for_human" ]; then
+                echo "$id: adherence review: FAIL, but the job is no longer succeeded; leaving it untouched" >&2
+                return 2
+            fi
+            _append_event "$id" "adherence_reviewed" \
+                "$(jq -nc --arg verdict "fail" --arg notes "$notes" --argjson attempts "$new_attempts" --arg status "$adherence_status" \
+                    '{verdict: $verdict, notes: $notes, attempts: $attempts, status: $status, deliverable: "local"}')"
+            _append_event "$id" "awaiting_input" \
+                "$(jq -nc --arg notes "$notes" --arg q "$local_q" \
+                    '{paused_reason: "adherence_blocked", notes: $notes, question: $q,
+                      summary: ("adherence review failed (local deliverable): " + ($notes | gsub("[\u0000-\u001f\u007f-\u009f]+"; " ") | .[0:160]))}')"
+            echo "$id: adherence review: FAIL (local deliverable) — transitioning to awaiting (adherence_blocked); no automatic rework"
+            return 1
+        fi
         if [ "$esc_attempts" -eq 0 ]; then
             adherence_status="failed_first"
             # Store notes and pending_answer; runner re-queues with activity=cody_rework.
@@ -4913,7 +5009,8 @@ _archive_facts() {
         '{id: .id, repo: (.repo // ""), repo_path: (.repo_path // ""),
           branch: (.branch // ""), work_dir: (.work_dir // ""),
           isolation: (.isolation // "worktree"), pr_url: (.pr_url // null),
-          state: (.state // ""), no_pr: (.no_pr // false), events_path: $ep}' \
+          state: (.state // ""), no_pr: (.no_pr // false),
+          deliverable: (.deliverable // "pr"), events_path: $ep}' \
         "$job_file"
 }
 

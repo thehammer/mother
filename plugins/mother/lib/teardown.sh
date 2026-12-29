@@ -15,7 +15,7 @@
 #
 # Facts blob shape:
 #   {"id":"...","repo":"...","repo_path":"...","branch":"...","work_dir":"...",
-#    "isolation":"worktree","pr_url":"...","state":"succeeded","no_pr":false,
+#    "isolation":"worktree","pr_url":"...","state":"succeeded","no_pr":false,"deliverable":"pr",
 #    "events_path":"/…/archive/2026-07/<id>.events.jsonl"}
 #
 # Side-channel result variables (mirrors the _apply_posture_bias /
@@ -129,6 +129,8 @@ _teardown_gate() {
     pr_url=$(_facts_get "$facts" '.pr_url // empty')
     state=$(_facts_get "$facts" '.state // ""')
     no_pr=$(_facts_get "$facts" '.no_pr // false')
+    local deliverable
+    deliverable=$(_facts_get "$facts" '.deliverable // "pr"')
 
     # Live-branch probe: regardless of what the STORED pr_url says, check
     # whether the job's branch currently has ITS OWN open PR. A branch can
@@ -165,6 +167,9 @@ _teardown_gate() {
             succeeded)
                 if [ "$no_pr" = "true" ]; then
                     echo "proceed:no_pr_by_design"
+                elif [ "$deliverable" = "local" ]; then
+                    # The repo was verified untouched (clean tree, no commits); the work lives outside it.
+                    echo "proceed:local_deliverable"
                 else
                     # A work_dir that is SET but absent from disk is not
                     # ambiguous: no local worktree content is at risk, and

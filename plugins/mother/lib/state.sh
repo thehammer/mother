@@ -1458,6 +1458,7 @@ _dep_gate() {
 
     no_pr=$(jq -r '.no_pr // false' "$rec" 2>/dev/null)
     [ "$no_pr" = "true" ] && { echo "satisfied"; return 0; }
+    [ "$(jq -r '.deliverable // "pr"' "$rec" 2>/dev/null)" = "local" ] && { echo "satisfied"; return 0; }
     pr_url=$(jq -r '.pr_url // ""' "$rec" 2>/dev/null)
     [ -n "$pr_url" ] || { echo "blocked:dep_no_pr_url"; return 0; }
 
