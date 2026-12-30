@@ -384,6 +384,18 @@ mother_compose_project() {
 
 : "${MOTHER_RATE_LIMIT_CACHE:=$MOTHER_ROOT/rate-limits.json}"
 : "${MOTHER_BISHOP_POSTURE_FILE:=${HOME:-}/.claude/budget-posture.json}"
+# config.env must be read BEFORE these defaults: mother_config_load treats a
+# variable that is already set as coming from the environment and skips it, so a
+# default applied first would silently override the operator's configured cap.
+# Order of precedence: environment, then config.env, then the default.
+type mother_config_get >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/config.sh"
+for _quota_var in MOTHER_QUOTA_CAP_5H_PCT MOTHER_QUOTA_CAP_7D_PCT MOTHER_QUOTA_FEED_MAX_AGE_S; do
+    if eval "[ \"\${$_quota_var+set}\" != set ]"; then
+        _quota_val=$(mother_config_get "$_quota_var")
+        [ -n "$_quota_val" ] && printf -v "$_quota_var" '%s' "$_quota_val"
+    fi
+done
+unset _quota_var _quota_val
 : "${MOTHER_QUOTA_CAP_5H_PCT:=90}"
 : "${MOTHER_QUOTA_CAP_7D_PCT:=90}"
 : "${MOTHER_QUOTA_FEED_MAX_AGE_S:=1800}"
