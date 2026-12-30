@@ -1673,3 +1673,23 @@ EOS
     wait "$tick" || true
     [ "$(jq -r '.pause_requested // false' "$JOBS_DIR/pausing-lock.json")" = "false" ]
 }
+
+# ---------------------------------------------------------------------------
+# Caps from config.env
+# ---------------------------------------------------------------------------
+
+@test "a cap set only in config.env is honoured, per window" {
+    printf 'MOTHER_QUOTA_CAP_7D_PCT=100\n' > "$MOTHER_ROOT/config.env"
+    run _qjson
+    [ "$status" -eq 0 ]
+    [ "$(echo "$output" | jq -r .windows.seven_day.cap_pct)" = "100" ]
+    [ "$(echo "$output" | jq -r .windows.five_hour.cap_pct)" = "90" ]
+}
+
+@test "the environment still wins over a cap in config.env" {
+    printf 'MOTHER_QUOTA_CAP_7D_PCT=100\n' > "$MOTHER_ROOT/config.env"
+    export MOTHER_QUOTA_CAP_7D_PCT=75
+    run _qjson
+    [ "$status" -eq 0 ]
+    [ "$(echo "$output" | jq -r .windows.seven_day.cap_pct)" = "75" ]
+}

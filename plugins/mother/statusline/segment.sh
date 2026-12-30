@@ -21,6 +21,14 @@
 : "${MOTHER_STATUSLINE_TTL:=10}"  # seconds
 : "${MOTHER_ROOT:=${MOTHER_LIVE_ROOT:-$HOME/.mother}}"
 : "${MOTHER_RATE_LIMIT_CACHE:=$MOTHER_ROOT/rate-limits.json}"
+# A cap in config.env applies here too (environment first, then the file).
+for _mother_cap in MOTHER_QUOTA_CAP_5H_PCT MOTHER_QUOTA_CAP_7D_PCT; do
+    if [ -r "$MOTHER_ROOT/config.env" ] && eval "[ \"\${$_mother_cap+set}\" != set ]"; then
+        _mother_val=$(sed -n "s/^$_mother_cap=//p" "$MOTHER_ROOT/config.env" 2>/dev/null | tail -n 1 | tr -d "\"'")
+        [ -n "$_mother_val" ] && printf -v "$_mother_cap" '%s' "$_mother_val"
+    fi
+done
+unset _mother_cap _mother_val
 : "${MOTHER_QUOTA_CAP_5H_PCT:=90}"
 : "${MOTHER_QUOTA_CAP_7D_PCT:=90}"
 
