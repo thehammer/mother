@@ -1017,6 +1017,18 @@ _run_heading_for_success() {
     return 0
 }
 
+# True when the last run's own result event is an API error (a 429 can exit 0
+# with `subtype: success`). Prints its classification.
+_run_result_api_error() {
+    local c
+    c=$(mother_classify_exit "$log_path" "$log_offset_at_spawn" 1 2>/dev/null) || return 1
+    printf '%s' "$c" | jq -e '
+        (.api_error_status != null)
+        and (.reason | IN("api_error","rate_limited","api_overloaded","billing","auth_error"))' \
+        >/dev/null 2>&1 || return 1
+    printf '%s' "$c"
+}
+
 # True when this job's gates are enforced: crew mode enforce, gates enabled,
 # not a pipeline job (pipelines are gated in observe only until HC-15).
 _gates_enforced() {
@@ -1189,6 +1201,9 @@ _run_gates_observe() {
         _gates_run_attempt "$n" "$max" observe "$orig_activity" "$posture"
         # A cancel or a newer supervisor that arrived while the gates ran wins.
         _gates_still_ours || return 0
+        # An API-error run did no work: no fix turn (it would move the log
+        # offset and hide the error); the post-exit path fails the job.
+        _run_result_api_error >/dev/null && return 0
         [ "$_gates_status" = "failed" ] && [ "$n" -lt "$limit" ] || break
         rc=0
         _gates_fix "$n" "$limit" "$orig_activity" || rc=$?
@@ -1320,10 +1335,17 @@ _gates_write_fix_prompt() {
             [ -n "$hint" ] && printf 'Hint: %s\n\n' "$hint"
         done
         printf -- '---\n\n'
-        printf 'Fix the cause of each failure above, then commit and push to the same branch (`%s`).\n' "$branch"
-        printf 'Do not open a second PR. Never suppress a check, add a baseline or ignore entry, or skip a test\n'
-        printf 'to turn a gate green, unless the plan says to. Once you have pushed, stop: Mother re-runs the\n'
-        printf 'gates. This was attempt %s of %s.\n' "$n" "$max"
+        local then_do="commit and push to the same branch (\`$branch\`).
+Do not open a second PR." done_when="pushed"
+        if _gates_job_no_pr; then
+            then_do="commit on the same branch (\`$branch\`).
+This job has no PR: do not push."
+            done_when="committed"
+        fi
+        printf 'Fix the cause of each failure above, then %s\n' "$then_do"
+        printf 'Never suppress a check, add a baseline or ignore entry, or skip a test to turn a gate green,\n'
+        printf 'unless the plan says to. Once you have %s, stop: Mother re-runs the gates.\n' "$done_when"
+        printf 'This was attempt %s of %s.\n' "$n" "$max"
     } >"$file" 2>/dev/null
 }
 
@@ -1531,6 +1553,8 @@ _run_gates_enforce() {
         _gates_run_attempt "$n" "$max" enforce "$orig_activity" "$posture"
         # A cancel or a newer supervisor that arrived while the gates ran wins.
         _gates_still_ours || break
+        # As in observe; also no `gh pr ready` or hold for an API-error run.
+        _run_result_api_error >/dev/null && break
         case "$_gates_status" in
             passed|incomplete) _gates_present "$_gates_status"; _gates_outcome=presented; break ;;
         esac
@@ -4819,11 +4843,7 @@ fi
 # when it failed the job, 1 when the result is not an API error.
 _fail_on_api_error_result() {
     local c d
-    c=$(mother_classify_exit "$log_path" "$log_offset_at_spawn" 1 2>/dev/null) || return 1
-    printf '%s' "$c" | jq -e '
-        (.api_error_status != null)
-        and (.reason | IN("api_error","rate_limited","api_overloaded","billing","auth_error"))' \
-        >/dev/null 2>&1 || return 1
+    c=$(_run_result_api_error) || return 1
     d=$(printf '%s' "$c" | jq -c --argjson code "${exit_code:-0}" '. + {exit_code: $code}')
     _append_metrics "failed" "$d"
     _transition failed "$d"

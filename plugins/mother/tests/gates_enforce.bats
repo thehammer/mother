@@ -1240,3 +1240,76 @@ BISHOP
     local block; block=$(gh_mock_last_body "$GE_PR" | _ge_block)
     [[ "$block" == *"**Gates incomplete: slow did not run**"* ]]
 }
+
+# ---------------------------------------------------------------------------
+# A run whose result event is an API error did no work: no fix turn may resume
+# it (that would hide the error behind a later run), and the job fails with the
+# classified reason.
+
+# _ge_api_error_first_run — invocation 1 exits 0 with a 429 result event; any
+# later invocation would fix the gate and succeed.
+_ge_api_error_first_run() {
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"API Error: 429 rate_limit_error","total_cost_usd":0,"modelUsage":{}}' \
+        > "$MOTHER_ROOT/result-429.jsonl"
+    _ge_behave 1 'OUT_FILE="$ROOT/result-429.jsonl"'
+    _ge_behave 2 "$GE_FIX_SNIPPET"
+}
+
+# _ge_assert_rate_limited_no_fix <id>
+_ge_assert_rate_limited_no_fix() {
+    echo "state=$(_ge_job_json "$1" '.state') reason=$(_ge_job_json "$1" '.failure_reason') claude=$(_ge_claude_count)"
+    [ "$(_ge_claude_count)" = "1" ]
+    _ge_ev "$1" '[.[] | select(.kind == "gate_fix_started")] | length == 0'
+    [ "$(_ge_job_json "$1" '.state')" = "failed" ]
+    [ "$(_ge_job_json "$1" '.failure_reason')" = "rate_limited" ]
+    [ "$(_ge_job_json "$1" '.paused_reason // "none"')" = "none" ]
+    _ge_ev "$1" '[.[] | select(.kind == "succeeded" or .kind == "gates_exhausted" or .kind == "decision_opened")] | length == 0'
+}
+
+@test "observe: a run that ended in an API error gets no fix turn and fails rate_limited" {
+    local id="g-e1"
+    _ge_observe_job "$id" 3 "$(_ge_observe_fixme)"
+    _ge_api_error_first_run
+    _ge_run "$id"
+    _ge_assert_rate_limited_no_fix "$id"
+}
+
+@test "enforce: a run that ended in an API error gets no fix turn, fails rate_limited and its PR is not marked ready" {
+    local id="g-e2"
+    _ge_pr "$id"
+    _ge_job "$id" ".crew = $(_ge_crew "$(_ge_check fixme "$GE_FIXME_RUN" "{\"hint\":\"$GE_HINT\"}")")"
+    _ge_api_error_first_run
+    _ge_run "$id"
+    _ge_assert_rate_limited_no_fix "$id"
+    [ -z "$(_ge_ready_calls)" ]
+    _ge_ev "$id" '[.[] | select(.kind == "pr_marked_ready")] | length == 0'
+}
+
+# ---------------------------------------------------------------------------
+# What the fix turn is told to do with its fix
+
+@test "enforce: the fix prompt tells a no_pr job to commit and does not tell it to push" {
+    local id="g-p1"
+    touch "$MOTHER_ROOT/ge-no-pr-url"
+    _ge_job "$id" ".no_pr = true | .crew = $(_ge_crew "$(_ge_check fixme "$GE_FIXME_RUN")")"
+    _ge_behave 2 "$GE_FIX_SNIPPET"
+    _ge_run "$id"
+
+    [ "$(_ge_claude_count)" = "2" ]
+    grep -qi 'commit' "$MOTHER_ROOT/stdin.2"
+    # "do not push" is fine; any other mention of pushing is an instruction to.
+    run bash -c "sed -E 's/(do not|don.t|never|no need to) push(ed)?//Ig' '$MOTHER_ROOT/stdin.2' | grep -i 'push'"
+    echo "$output"
+    [ "$status" -eq 1 ]
+}
+
+@test "enforce: the fix prompt tells a PR job to commit and push" {
+    local id="g-p2"
+    _ge_pr "$id"
+    _ge_job "$id" ".crew = $(_ge_crew "$(_ge_check fixme "$GE_FIXME_RUN")")"
+    _ge_behave 2 "$GE_FIX_SNIPPET"
+    _ge_run "$id"
+
+    [ "$(_ge_claude_count)" = "2" ]
+    grep -qi 'commit and push' "$MOTHER_ROOT/stdin.2"
+}

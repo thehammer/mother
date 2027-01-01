@@ -952,7 +952,8 @@ true), where: any|sandbox (default any), timeout_s 1..3600 (default 900), hint <
   resume the session with the red gates, excerpts and hints, usage row `run_kind: gate_fix`), re-reads the PR url
   and gates again. The limit is `max_attempts` (non-numeric or 0 = 3), and 1 (no fix turn) under `conservative`,
   for pipeline jobs, or with `MOTHER_GATES_OBSERVE_FIX=0`; `.gates.max_attempts` still records the configured
-  number. A continuation keeps counting attempts. A fix run that does not finish (cancel, await, failure, idle
+  number. In both modes a run whose result event is an API error (`_run_result_api_error`) gets no fix turn,
+  PR-ready or hold: the post-exit path fails the job. A continuation keeps counting attempts. A fix run that does not finish (cancel, await, failure, idle
   reap) leaves the job's state to the normal post-exit path. Observe never touches the PR (no draft, ready or body
   edit), never holds and never emits `gates_exhausted` or a decision: still red at the limit ends `succeeded`
   with `.gates.status: failed`. Pipeline jobs in an enforce repo stay on this path (`.gates.mode = "enforce"`,
