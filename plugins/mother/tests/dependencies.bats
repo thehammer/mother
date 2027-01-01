@@ -11,13 +11,19 @@
 #   _dep_state <id>           — job state, falling back to the archive, else "missing"
 #   _dep_record <id>          — path of the dependency's JSON (jobs, else archive); empty if missing
 #   _dep_pr_merge_state <url> — merged | open | closed | unknown  (via `gh pr view`)
-#   _dep_gate <id>            — satisfied | wait:<reason> | blocked:<reason>
+#   _dep_gate <id> <dependent-job-file>
+#                             — satisfied | wait:<reason> | blocked:<reason>
+#
+# A merged PR is not enough: the work must have reached the DEPENDENT's base
+# branch (directly, by containment, or through a chain of further PRs). The
+# `gh` stand-in and its fixtures live in dep_gh_mock.bash.
 #   _promote_ready            — queued -> ready when all deps satisfied; records .dep_wait otherwise
 #
 # Time-dependent tests (poll-interval expiry) sleep a couple of seconds; that
 # is the price of not reaching into cache internals.
 
 load 'test_helper'
+load 'dep_gh_mock'
 
 PR_URL="https://github.com/Carefeed/test/pull/77"
 
@@ -27,6 +33,7 @@ setup() {
     export MOTHER_DEP_PR_POLL_INTERVAL=3600
     export MOCK_GH_STATE=OPEN
     export MOCK_GH_EXIT=0
+    unset MOCK_GH_BASE MOCK_GH_SHA MOCK_GH_DEFAULT_BRANCH MOCK_GH_FAIL
     _install_gh
 }
 
@@ -36,35 +43,6 @@ teardown() {
 
 # ---------------------------------------------------------------------------
 # helpers
-
-# Mock `gh`: records every invocation to $MOTHER_ROOT/gh-calls; answers
-# `pr view ... state` with $MOCK_GH_STATE; fails when MOCK_GH_EXIT != 0.
-_install_gh() {
-    cat > "$_MOCK_BIN/gh" <<'GH'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "${MOTHER_ROOT:?}/gh-calls"
-if [ "${MOCK_GH_EXIT:-0}" != "0" ]; then
-    echo "gh: simulated failure" >&2
-    exit "${MOCK_GH_EXIT}"
-fi
-case "$*" in
-    *"pr view"*)
-        printf '%s\n' "${MOCK_GH_STATE:-OPEN}"
-        ;;
-    *) echo "" ;;
-esac
-exit 0
-GH
-    chmod +x "$_MOCK_BIN/gh"
-}
-
-_gh_call_count() {
-    if [ -f "$MOTHER_ROOT/gh-calls" ]; then
-        wc -l < "$MOTHER_ROOT/gh-calls" | tr -d ' '
-    else
-        echo 0
-    fi
-}
 
 # Run a snippet with lib/state.sh sourced, the way bin/mother would.
 _st() {
@@ -237,7 +215,8 @@ _event_count() {
 
 @test "_dep_gate: a succeeded dependency whose PR is merged is satisfied" {
     _make_dep_with_pr "dep-x"
-    MOCK_GH_STATE=MERGED run _st "_dep_gate dep-x"
+    _make_dependent "child" "dep-x"
+    MOCK_GH_STATE=MERGED run _st "_dep_gate dep-x '$JOBS_DIR/child.json'"
     [ "$output" = "satisfied" ]
 }
 
@@ -275,7 +254,8 @@ _event_count() {
 @test "_dep_gate: an archived dependency with a merged PR is satisfied" {
     mkdir -p "$ARCHIVE_DIR/2026-09"
     jq -n --arg u "$PR_URL" '{id:"dep-arch", state:"succeeded", pr_url:$u}' > "$ARCHIVE_DIR/2026-09/dep-arch.json"
-    MOCK_GH_STATE=MERGED run _st "_dep_gate dep-arch"
+    _make_dependent "child" "dep-arch"
+    MOCK_GH_STATE=MERGED run _st "_dep_gate dep-arch '$JOBS_DIR/child.json'"
     [ "$output" = "satisfied" ]
 }
 
@@ -591,4 +571,565 @@ _event_count() {
         [ "$n_fs" -eq "$n_fid" ] || bad="$bad $f(force_start=$n_fs,ignore_deps=$n_fid)"
     done < <(grep -rl 'force_start = null' "$root/bin" "$root/lib")
     [ -z "$bad" ] || { echo "mismatch:$bad"; false; }
+}
+
+# ===========================================================================
+# The dependency's work must reach the DEPENDENT's base branch
+# ===========================================================================
+
+# dep-a: succeeded, opened PR #77 (same repo as the dependents).
+# Usage: _dep_merged_into <base-branch>
+_dep_merged_into() {
+    _make_dep_with_pr "dep-a"
+    gh_fix_pr 77 MERGED "$1" "2026-09-10T12:00:00Z"
+}
+
+# Queued dependent on dep-a whose base_ref is <base_ref>.
+# Usage: _child <id> [base_ref]
+_child() {
+    make_job "$1" "queued" ".depends_on = [\"dep-a\"] | .base_ref = \"${2-origin/main}\""
+}
+
+_gate() { _st "_dep_gate dep-a '$JOBS_DIR/$1.json'"; }
+
+_gh_calls_matching() {
+    grep -c -- "$1" "$MOTHER_ROOT/gh-calls" 2>/dev/null || true
+}
+
+_dep_cache_file() {
+    echo "$RUNNER_DIR/dep-pr-cache/$(printf '%s' "$PR_URL" | shasum | cut -d' ' -f1).json"
+}
+
+# --- merged straight into the base -----------------------------------------
+
+@test "base gate: a PR merged into the dependent's base satisfies it, with no further lookups" {
+    _dep_merged_into main
+    _child child
+
+    run _gate child
+    [ "$output" = "satisfied" ]
+    [ "$(_gh_calls_matching 'compare/')" -eq 0 ]
+    [ "$(_gh_calls_matching 'pr list')" -eq 0 ]
+
+    run _st "_promote_ready"
+    assert_job_field child '.state' "ready"
+    assert_event_kind child "dependency_satisfied"
+}
+
+@test "base gate: origin/, refs/remotes/origin/ and bare spellings of base_ref name the same branch" {
+    _dep_merged_into release/1.0
+    _child child-a "origin/release/1.0"
+    _child child-b "refs/remotes/origin/release/1.0"
+    _child child-c "release/1.0"
+    run _st "_promote_ready"
+    assert_job_field child-a '.state' "ready"
+    assert_job_field child-b '.state' "ready"
+    assert_job_field child-c '.state' "ready"
+}
+
+@test "base gate: without the dependent's job file a merged PR is never reported satisfied" {
+    _dep_merged_into main
+    run _st "_dep_gate dep-a"
+    [ "$output" = "wait:pr_state_unknown" ]
+}
+
+# --- merged somewhere else --------------------------------------------------
+
+@test "base gate: a PR merged into another branch with no PR onwards blocks the dependent" {
+    _dep_merged_into feature/x
+    _child child
+
+    run _gate child
+    [ "$output" = "blocked:merged_to_other_branch" ]
+
+    run _st "_promote_ready"
+    assert_job_field child '.state' "queued"
+    assert_job_field child '.dep_wait.status' "blocked"
+    assert_job_field child '.dep_wait.reason' "merged_to_other_branch"
+    assert_job_field child '.dep_wait.merged_into' "feature/x"
+    assert_job_field child '.dep_wait.expected_base' "main"
+    assert_event_kind child "dependency_blocked"
+}
+
+@test "base gate: the blocked message names the PR, both branches and both ways out" {
+    _dep_merged_into feature/x
+    _child child
+    run _st "_promote_ready"
+
+    local msg; msg=$(jq -r '.dep_wait.message // ""' "$JOBS_DIR/child.json")
+    [[ "$msg" == *"#77"* ]]
+    [[ "$msg" == *"feature/x"* ]]
+    [[ "$msg" == *"main"* ]]
+    [[ "$msg" == *"merg"* ]]
+    [[ "$msg" == *"mother force-start child --ignore-deps"* ]]
+
+    run mother status child
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"$msg"* ]]
+}
+
+@test "base gate: an OPEN PR from that branch means wait, and dep_wait names both branches" {
+    _dep_merged_into feature/x
+    gh_fix_head feature/x 80 OPEN main
+    _child child
+
+    run _gate child
+    [ "$output" = "wait:merged_to_other_branch" ]
+
+    run _st "_promote_ready"
+    assert_job_field child '.state' "queued"
+    assert_job_field child '.dep_wait.status' "wait"
+    assert_job_field child '.dep_wait.reason' "merged_to_other_branch"
+    assert_job_field child '.dep_wait.merged_into' "feature/x"
+    assert_job_field child '.dep_wait.expected_base' "main"
+    local msg; msg=$(jq -r '.dep_wait.message // ""' "$JOBS_DIR/child.json")
+    [[ "$msg" == *"#77"* ]]
+    [[ "$msg" == *"feature/x"* ]]
+    [[ "$msg" == *"main"* ]]
+    assert_event_kind child "dependency_waiting"
+
+    run mother status child
+    [[ "$output" == *"$msg"* ]]
+}
+
+@test "base gate: once that onward PR squash-merges into the base the dependent is released" {
+    export MOTHER_DEP_PR_POLL_INTERVAL=1
+    _dep_merged_into feature/x
+    gh_fix_head feature/x 80 OPEN main
+    _child child
+    run _st "_promote_ready"
+    assert_job_field child '.state' "queued"
+
+    # Squash merge: main does NOT contain #77's merge commit.
+    gh_fix_head feature/x 80 MERGED main "2026-09-11T12:00:00Z"
+    gh_fix_compare "$(gh_sha 77)" main diverged
+    sleep 2
+    run _st "_promote_ready"
+    assert_job_field child '.state' "ready"
+    assert_job_field child '.dep_wait // "null"' "null"
+    assert_event_kind child "dependency_satisfied"
+}
+
+@test "base gate: an onward PR merged BEFORE the dependency landed on the branch does not count" {
+    _dep_merged_into feature/x
+    gh_fix_head feature/x 80 MERGED main "2026-09-09T12:00:00Z"
+    _child child
+
+    run _gate child
+    [ "$output" = "blocked:merged_to_other_branch" ]
+    run _st "_promote_ready"
+    assert_job_field child '.state' "queued"
+}
+
+@test "base gate: an onward PR that was closed unmerged does not count" {
+    _dep_merged_into feature/x
+    gh_fix_head feature/x 80 CLOSED main
+    _child child
+    run _gate child
+    [ "$output" = "blocked:merged_to_other_branch" ]
+}
+
+@test "base gate: onward PRs from forks are ignored (merged or open)" {
+    _dep_merged_into feature/x
+    gh_fix_head feature/x 80 MERGED main "2026-09-11T12:00:00Z" true
+    gh_fix_head feature/x 81 OPEN main "2026-09-11T12:00:00Z" true
+    _child child
+    run _gate child
+    [ "$output" = "blocked:merged_to_other_branch" ]
+}
+
+@test "base gate: a chain of two onward PRs reaching the base satisfies the dependent" {
+    _dep_merged_into feature/x
+    gh_fix_head feature/x 80 MERGED feature/y "2026-09-11T12:00:00Z"
+    gh_fix_head feature/y 81 MERGED main "2026-09-12T12:00:00Z"
+    _child child
+    run _gate child
+    [ "$output" = "satisfied" ]
+}
+
+@test "base gate: an open PR further down the chain means wait" {
+    _dep_merged_into feature/x
+    gh_fix_head feature/x 80 MERGED feature/y "2026-09-11T12:00:00Z"
+    gh_fix_head feature/y 81 OPEN main
+    _child child
+    run _gate child
+    [ "$output" = "wait:merged_to_other_branch" ]
+}
+
+@test "base gate: an onward PR whose merge commit the base contains satisfies the dependent" {
+    _dep_merged_into feature/x
+    gh_fix_head feature/x 80 MERGED integration "2026-09-11T12:00:00Z"
+    gh_fix_compare "$(gh_sha 80)" main ahead
+    _child child
+    run _gate child
+    [ "$output" = "satisfied" ]
+}
+
+@test "base gate: branches that merge into each other terminate and never satisfy" {
+    _dep_merged_into feature/x
+    gh_fix_head feature/x 80 MERGED feature/y "2026-09-11T12:00:00Z"
+    gh_fix_head feature/y 81 MERGED feature/x "2026-09-12T12:00:00Z"
+    _child child
+    run _gate child
+    [ "$output" = "blocked:merged_to_other_branch" ]
+    [ "$(_gh_calls_matching 'pr list')" -le 6 ]
+}
+
+@test "base gate: a chain longer than the step limit is given up on, not followed for ever" {
+    _dep_merged_into step/0
+    local i
+    for i in 0 1 2 3 4 5 6 7; do
+        gh_fix_head "step/$i" $((80 + i)) MERGED "step/$((i + 1))" "2026-09-1${i}T13:00:00Z"
+    done
+    gh_fix_head "step/8" 90 MERGED main "2026-09-19T13:00:00Z"
+    _child child
+    run _gate child
+    [[ "$output" =~ ^(wait|blocked): ]]
+    [ "$(_gh_calls_matching 'pr list')" -le 6 ]
+}
+
+# --- containment ------------------------------------------------------------
+
+@test "base gate: a base that contains the merge commit satisfies although the PR's base was another branch" {
+    _dep_merged_into feature/x
+    gh_fix_compare "$(gh_sha 77)" main ahead
+    _child child
+    run _gate child
+    [ "$output" = "satisfied" ]
+}
+
+@test "base gate: compare status identical counts as contained" {
+    _dep_merged_into feature/x
+    gh_fix_compare "$(gh_sha 77)" main identical
+    _child child
+    run _gate child
+    [ "$output" = "satisfied" ]
+}
+
+@test "base gate: compare behind is not contained" {
+    _dep_merged_into feature/x
+    gh_fix_compare "$(gh_sha 77)" main behind
+    _child child
+    run _gate child
+    [ "$output" = "blocked:merged_to_other_branch" ]
+}
+
+@test "base gate: a compare 404 means not contained (a real answer, not an unknown)" {
+    _dep_merged_into feature/x
+    gh_fix_compare "$(gh_sha 77)" main 404
+    _child child
+    run _gate child
+    [ "$output" = "blocked:merged_to_other_branch" ]
+}
+
+@test "base gate: a base branch with a slash is url-encoded in the compare call" {
+    _dep_merged_into feature/x
+    gh_fix_compare "$(gh_sha 77)" release/2.0 ahead
+    _child child "origin/release/2.0"
+    run _gate child
+    [ "$output" = "satisfied" ]
+    grep -qF "repos/Carefeed/test/compare/$(gh_sha 77)...release%2F2.0" "$MOTHER_ROOT/gh-calls"
+}
+
+@test "base gate: two dependents of one PR with different bases get different answers" {
+    _dep_merged_into feature/x
+    _child child-main "origin/main"
+    _child child-x "origin/feature/x"
+
+    run _st "_promote_ready"
+    run _st "_promote_ready"
+
+    assert_job_field child-x '.state' "ready"
+    assert_job_field child-main '.state' "queued"
+    assert_job_field child-main '.dep_wait.reason' "merged_to_other_branch"
+}
+
+# --- the PR cache -----------------------------------------------------------
+
+@test "_dep_pr_merge_state: the cache records base, merge sha and merge time" {
+    gh_fix_pr 77 MERGED main "2026-09-10T12:00:00Z"
+    run _st "_dep_pr_merge_state '$PR_URL'"
+    [ "$output" = "merged" ]
+    local c; c=$(_dep_cache_file)
+    [ "$(jq -r '.state' "$c")" = "merged" ]
+    [ "$(jq -r '.base' "$c")" = "main" ]
+    [ "$(jq -r '.merge_sha' "$c")" = "$(gh_sha 77)" ]
+    [ "$(jq -r '.merged_at' "$c")" = "2026-09-10T12:00:00Z" ]
+    [ -n "$(jq -r '.checked_at // ""' "$c")" ]
+}
+
+@test "_dep_pr_merge_state: a MERGED answer without a base is unknown, not merged" {
+    MOCK_GH_STATE=MERGED MOCK_GH_BASE="" run _st "_dep_pr_merge_state '$PR_URL'"
+    [ "$output" = "unknown" ]
+}
+
+@test "_dep_pr_merge_state: an old cache record saying merged with no base is asked again at once" {
+    mkdir -p "$RUNNER_DIR/dep-pr-cache"
+    jq -nc --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{state: "merged", checked_at: $t}' > "$(_dep_cache_file)"
+    MOCK_GH_STATE=OPEN run _st "_dep_pr_merge_state '$PR_URL'"
+    [ "$output" = "open" ]
+    [ "$(_gh_call_count)" -eq 1 ]
+}
+
+@test "base gate: an old merged cache record never releases a dependent on its own word" {
+    mkdir -p "$RUNNER_DIR/dep-pr-cache"
+    jq -nc --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{state: "merged", checked_at: $t}' > "$(_dep_cache_file)"
+    _dep_merged_into feature/x
+    _child child
+    run _st "_promote_ready"
+    assert_job_field child '.state' "queued"
+    assert_job_field child '.dep_wait.reason' "merged_to_other_branch"
+}
+
+# --- gh failing at any step -------------------------------------------------
+
+# The child stays queued, waiting, with pr_state_unknown: never released, never blocked.
+_assert_unknown() {
+    run _gate "$1"
+    [ "$output" = "wait:pr_state_unknown" ]
+    run _st "_promote_ready"
+    assert_job_field "$1" '.state' "queued"
+    assert_job_field "$1" '.dep_wait.status' "wait"
+    assert_job_field "$1" '.dep_wait.reason' "pr_state_unknown"
+}
+
+@test "base gate: gh pr view failing is pr_state_unknown" {
+    export MOCK_GH_FAIL=view
+    _dep_merged_into main
+    _child child
+    _assert_unknown child
+}
+
+@test "base gate: gh compare failing (not a 404) is pr_state_unknown" {
+    export MOCK_GH_FAIL=compare
+    _dep_merged_into feature/x
+    _child child
+    _assert_unknown child
+}
+
+@test "base gate: gh pr list failing is pr_state_unknown" {
+    export MOCK_GH_FAIL=list
+    _dep_merged_into feature/x
+    _child child
+    _assert_unknown child
+}
+
+@test "base gate: failing to learn the default branch is pr_state_unknown" {
+    export MOCK_GH_FAIL=repo
+    _dep_merged_into main
+    _child child "HEAD"
+    _assert_unknown child
+}
+
+@test "base gate: a failed lookup is retried after the poll interval and can then succeed" {
+    export MOTHER_DEP_PR_POLL_INTERVAL=1
+    _dep_merged_into feature/x
+    gh_fix_compare "$(gh_sha 77)" main ahead
+    _child child
+    MOCK_GH_FAIL="compare list" run _st "_promote_ready"
+    assert_job_field child '.state' "queued"
+    sleep 2
+    run _st "_promote_ready"
+    assert_job_field child '.state' "ready"
+}
+
+# --- gh call economy --------------------------------------------------------
+
+@test "base gate: once the base is reached through a chain, later passes make no gh call" {
+    export MOTHER_DEP_PR_POLL_INTERVAL=0
+    _dep_merged_into feature/x
+    gh_fix_head feature/x 80 MERGED main "2026-09-11T12:00:00Z"
+    _child child-1
+    run _st "_promote_ready"
+    assert_job_field child-1 '.state' "ready"
+    local before; before=$(_gh_call_count)
+
+    _child child-2
+    run _st "_promote_ready"
+    assert_job_field child-2 '.state' "ready"
+    [ "$(_gh_call_count)" -eq "$before" ]
+}
+
+@test "base gate: while unmet, repeated passes make no new gh calls within the poll interval" {
+    export MOTHER_DEP_PR_POLL_INTERVAL=3600
+    _dep_merged_into feature/x
+    gh_fix_head feature/x 80 OPEN main
+    _child child
+    run _st "_promote_ready"
+    assert_job_field child '.dep_wait.reason' "merged_to_other_branch"
+    local first; first=$(_gh_call_count)
+    run _st "_promote_ready"
+    run _st "_promote_ready"
+    [ "$(_gh_call_count)" -eq "$first" ]
+    [ "$(_event_count child dependency_waiting)" -eq 1 ]
+}
+
+# --- default branch cases ---------------------------------------------------
+
+# dep-a lives in ANOTHER repo; its PR #9 merged into <base>. Default branch there: trunk.
+_other_repo_dep() {
+    make_job "dep-a" "succeeded" ".repo = \"otherrepo\" | .repo_path = \"/tmp/otherrepo\" | .pr_url = \"$(gh_url 9 Carefeed/other)\""
+    gh_fix_default Carefeed/other trunk
+    gh_fix_pr 9 MERGED "$1" "2026-09-10T12:00:00Z" Carefeed/other
+}
+
+@test "base gate: a dependency in another repo is met when it reached that repo's default branch" {
+    _other_repo_dep trunk
+    _child child
+    run _gate child
+    [ "$output" = "satisfied" ]
+}
+
+@test "base gate: a dependency in another repo that only reached a non-default branch is not met" {
+    # "main" is the dependent's base name, but means nothing in the other repo.
+    _other_repo_dep main
+    _child child
+    run _gate child
+    [ "$output" = "blocked:merged_to_other_branch" ]
+    run _st "_promote_ready"
+    assert_job_field child '.dep_wait.expected_base' "trunk"
+}
+
+@test "base gate: a dependent with base HEAD, empty or a bare sha is gated on the repo's default branch" {
+    export MOCK_GH_DEFAULT_BRANCH=develop
+    _dep_merged_into develop
+    _child child-head "HEAD"
+    _child child-empty ""
+    _child child-sha "0123456789abcdef0123456789abcdef01234567"
+    run _st "_promote_ready"
+    assert_job_field child-head '.state' "ready"
+    assert_job_field child-empty '.state' "ready"
+    assert_job_field child-sha '.state' "ready"
+}
+
+# --- dependencies with no PR -------------------------------------------------
+
+@test "base gate: no_pr and local-deliverable dependencies are satisfied with no gh call, whatever the base" {
+    make_job "dep-np" "succeeded" '.no_pr = true'
+    make_job "dep-local" "succeeded" '.deliverable = "local"'
+    make_job "child" "queued" '.depends_on = ["dep-np","dep-local"] | .base_ref = "origin/release/9"'
+    run _st "_promote_ready"
+    assert_job_field child '.state' "ready"
+    [ "$(_gh_call_count)" -eq 0 ]
+}
+
+# --- force-start reports what is still unmet ---------------------------------
+
+@test "force-start: a dependency merged into the dependent's base is not reported as unmet" {
+    _dep_merged_into main
+    _child child
+    run mother force-start child --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"still waiting on"* ]]
+}
+
+@test "force-start: a dependency merged into another branch is reported as unmet" {
+    _dep_merged_into feature/x
+    _child child
+    run mother force-start child --yes
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"still waiting on dep-a"*"merged_to_other_branch"* ]]
+}
+
+# ===========================================================================
+# retry / escalate / route-failure never skip the dependency gate
+# ===========================================================================
+
+# A failed job depending on dep-a.
+_failed_child() {
+    make_job "job-r" "failed" ".depends_on = [\"dep-a\"] | .failure_reason = \"${1:-unspecified}\""
+}
+
+@test "retry: a job with a succeeded-but-unmerged dependency is queued, and stays queued" {
+    _make_dep_with_pr "dep-a"
+    gh_fix_pr 77 OPEN main
+    _failed_child
+
+    run mother retry job-r --yes
+    [ "$status" -eq 0 ]
+    assert_job_field job-r '.state' "queued"
+    assert_job_field job-r '.retry_count' "1"
+
+    run _st "_promote_ready"
+    assert_job_field job-r '.state' "queued"
+    assert_job_field job-r '.dep_wait.reason' "pr_open"
+}
+
+@test "retry: a job whose dependency is met goes to queued and the gate releases it" {
+    _dep_merged_into main
+    _failed_child
+
+    run mother retry job-r --yes
+    [ "$status" -eq 0 ]
+    assert_job_field job-r '.state' "queued"
+    run _st "_promote_ready"
+    assert_job_field job-r '.state' "ready"
+}
+
+@test "retry: a job with no dependencies goes straight to ready" {
+    make_job "job-r" "failed"
+    run mother retry job-r --yes
+    [ "$status" -eq 0 ]
+    assert_job_field job-r '.state' "ready"
+}
+
+@test "escalate: a job with a dependency is queued for the gate to decide" {
+    _make_dep_with_pr "dep-a"
+    gh_fix_pr 77 OPEN main
+    _failed_child
+
+    run mother escalate job-r --yes
+    [ "$status" -eq 0 ]
+    assert_job_field job-r '.state' "queued"
+    assert_job_field job-r '.current_tier' "tier_1"
+    assert_job_field job-r '.escalation_count' "1"
+    run _st "_promote_ready"
+    assert_job_field job-r '.state' "queued"
+}
+
+@test "escalate: a job with no dependencies goes straight to ready" {
+    make_job "job-r" "failed"
+    run mother escalate job-r --yes
+    [ "$status" -eq 0 ]
+    assert_job_field job-r '.state' "ready"
+}
+
+@test "route-failure retry_once: a job with a finished dependency goes to queued" {
+    _make_dep_with_pr "dep-a"
+    gh_fix_pr 77 OPEN main
+    _failed_child worktree_create_failed
+
+    run mother route-failure job-r
+    [ "$status" -eq 0 ]
+    assert_job_field job-r '.state' "queued"
+    assert_job_field job-r '.auto_retry_count' "1"
+    run _st "_promote_ready"
+    assert_job_field job-r '.state' "queued"
+}
+
+@test "route-failure retry_once: a job with no dependencies goes to ready" {
+    make_job "job-r" "failed" '.failure_reason = "worktree_create_failed"'
+    run mother route-failure job-r
+    [ "$status" -eq 0 ]
+    assert_job_field job-r '.state' "ready"
+}
+
+@test "route-failure backoff: queued with its back-off fields, which survive the gate releasing it" {
+    _dep_merged_into main
+    _failed_child rate_limited
+
+    run mother route-failure job-r
+    [ "$status" -eq 0 ]
+    assert_job_field job-r '.state' "queued"
+    assert_job_field job-r '.backoff_count' "1"
+    local nb first
+    nb=$(jq -r '.not_before' "$JOBS_DIR/job-r.json")
+    first=$(jq -r '.backoff_first_at' "$JOBS_DIR/job-r.json")
+    [ "$nb" != "null" ]
+
+    run _st "_promote_ready"
+    assert_job_field job-r '.state' "ready"
+    assert_job_field job-r '.not_before' "$nb"
+    assert_job_field job-r '.backoff_first_at' "$first"
+    assert_job_field job-r '.backoff_count' "1"
 }

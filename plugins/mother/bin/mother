@@ -82,6 +82,8 @@ source "$MOTHER_LIB_DIR/state.sh"
 # shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/decision.sh" ]      && source "$MOTHER_LIB_DIR/decision.sh"
 # shellcheck source=/dev/null
+[ -r "$MOTHER_LIB_DIR/replace-dep.sh" ]   && source "$MOTHER_LIB_DIR/replace-dep.sh"
+# shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/prbody.sh" ]        && source "$MOTHER_LIB_DIR/prbody.sh"
 # shellcheck source=/dev/null
 source "$MOTHER_LIB_DIR/config.sh"
@@ -709,7 +711,7 @@ cmd_add() {
     local format="text" title=""
     local origin_label="" origin_project_override="" origin_session=""
     local origin_focus="" origin_focus_name=""
-    local expect_branch_mismatch_flag=0 priority_flag="" via_worker_flag=0
+    local expect_branch_mismatch_flag=0 priority_flag="" via_worker_flag=0 replaces=""
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -722,6 +724,7 @@ cmd_add() {
             --executor)         executor="$2"; shift 2 ;;
             --max-cost)         max_cost="$2"; shift 2 ;;
             --depends-on)       depends_on="$2"; shift 2 ;;
+            --replaces)         [ $# -ge 2 ] && [ -n "$2" ] || _die "add: --replaces needs a job id"; replaces="$2"; shift 2 ;;
             --title)            title="$2"; shift 2 ;;
             --format)           format="$2"; shift 2 ;;
             --label)            origin_label="$2"; shift 2 ;;
@@ -748,6 +751,8 @@ cmd_add() {
     if [ -n "$max_cost" ]; then
         _is_positive_number "$max_cost" || _die "add: --max-cost must be a positive number (got: $max_cost)"
     fi
+
+    [ -z "$replaces" ] || _replace_preflight "$replaces" "$depends_on"
 
     case "$isolation" in worktree|main-dir) ;; *) _die "isolation must be worktree or main-dir" ;; esac
     case "$executor"  in local-tmux)        ;; *) _die "executor must be local-tmux (for now)" ;; esac
@@ -1055,6 +1060,8 @@ $(_crew_error_lines "$repo" "$crew_json")" ;;
     if [ -n "$priority_flag" ] && [ "$priority_flag" != "normal" ]; then
         _append_event "$id" "priority_changed" "$(jq -nc --arg to "$priority_flag" '{from: "normal", to: $to, by: "add"}')"
     fi
+    _replace_warn_deps "$depends_on" "$replaces"
+    [ -z "$replaces" ] || _replace_after_add "$replaces" "$id" "$depends_on"
 
     if [ "$format" = "json" ]; then
         jq -n --arg id "$id" '{id: $id}'
@@ -1773,8 +1780,15 @@ cmd_status() {
         if [ -n "$dep_wait_line" ]; then
             echo ""
             echo "${dep_wait_line%|*}"
+            local dep_wait_msg
+            dep_wait_msg=$(jq -r '.dep_wait.message // empty' "$job_file")
+            [ -z "$dep_wait_msg" ] || echo "   $dep_wait_msg"
             if [ "${dep_wait_line##*|}" = "blocked" ]; then
                 echo "   This dependency will not resolve on its own; the job stays queued (never auto-cancelled)."
+                case "$(jq -r '.dep_wait.reason // ""' "$job_file")" in
+                    dep_cancelled|dep_failed|dep_missing)
+                        echo "   Run: mother replace-dep $(jq -r '.dep_wait.dep_id' "$job_file") <new-id>  (move dependents to a replacement job)" ;;
+                esac
                 echo "   Run: mother force-start $id --ignore-deps  (release it anyway)"
                 echo "   Or:  mother cancel $id"
             fi
@@ -2441,7 +2455,7 @@ cmd_force_start() {
         dep_wait_id=$(jq -r '.dep_wait.dep_id // ""' "$job_file")
         dep_wait_reason=$(jq -r '.dep_wait.reason // ""' "$job_file")
         for dep in $(jq -r '.depends_on[]?' "$job_file"); do
-            gate=$(_dep_gate "$dep")
+            gate=$(_dep_gate "$dep" "$job_file")
             [ "$gate" = "satisfied" ] || unmet_deps="${unmet_deps:+$unmet_deps, }$dep ($gate)"
         done
     fi
@@ -2569,23 +2583,21 @@ cmd_retry() {
     _job_locked "$id" _retry_locked "$id" "$state" "$was_hold" || exit $?
 }
 
+# _ready_or_queued <job_file>: where a job goes when it is re-run (retry,
+# escalate, failure routing). With any dependency it is `queued`, so
+# `_promote_ready` applies the one gate on its next tick; no gh call is made
+# under the job lock.
+_ready_or_queued() {
+    jq -r 'if ((.depends_on // []) | length) > 0 then "queued" else "ready" end' "$1"
+}
+
 # _retry_locked <id> <state> <was_hold>: the read-modify-write half of cmd_retry; runs under the job lock.
 _retry_locked() {
     local id="$1" state="$2" was_hold="$3" job_file
     job_file=$(_job_path "$id")
     local cur; cur=$(jq -r .state "$job_file")
     [ "$cur" = "$state" ] || _die "retry: job changed state while retrying ($state -> $cur)"
-    # State target: `ready` if all dependencies are succeeded, otherwise
-    # `queued` so _promote_ready handles them.
-    local deps; deps=$(jq -c '.depends_on // []' "$job_file")
-    local has_unmet=0 dep dep_state
-    for dep in $(echo "$deps" | jq -r '.[]'); do
-        dep_state="missing"
-        [ -f "$(_job_path "$dep")" ] && dep_state=$(jq -r .state "$(_job_path "$dep")")
-        case "$dep_state" in succeeded) ;; *) has_unmet=1; break ;; esac
-    done
-    local new_state="ready"
-    [ "$has_unmet" -eq 1 ] && new_state="queued"
+    local new_state; new_state=$(_ready_or_queued "$job_file")
 
     # Atomic write: reset state + clear ephemeral fields from the prior
     # run, while preserving depends_on, plan_path, repo metadata, and
@@ -2672,16 +2684,7 @@ cmd_escalate() {
         return 1
     fi
 
-    # Determine dependency state for the target state.
-    local deps; deps=$(jq -c '.depends_on // []' "$job_file")
-    local has_unmet=0 dep dep_state
-    for dep in $(echo "$deps" | jq -r '.[]'); do
-        dep_state="missing"
-        [ -f "$(_job_path "$dep")" ] && dep_state=$(jq -r .state "$(_job_path "$dep")")
-        case "$dep_state" in succeeded) ;; *) has_unmet=1; break ;; esac
-    done
-    local new_state="ready"
-    [ "$has_unmet" -eq 1 ] && new_state="queued"
+    local new_state; new_state=$(_ready_or_queued "$job_file")
 
     local merged
     merged=$(jq \
@@ -2965,7 +2968,9 @@ _rf_dep_file() {
     done
 }
 
-# Dependencies whose PR is not merged, as a JSON array [{job_id,pr_url,pr_state}].
+# Dependencies whose work has not reached this job's base through a merged PR,
+# as a JSON array [{job_id,pr_url,pr_state}]. pr_state is OPEN, CLOSED,
+# MERGED_ELSEWHERE or UNKNOWN.
 _rf_unmerged_deps() {
     local job_file="$1" dep depf url st out="[]"
     for dep in $(jq -r '.depends_on // [] | .[]' "$job_file"); do
@@ -2973,9 +2978,17 @@ _rf_unmerged_deps() {
         [ -n "$depf" ] || continue
         url=$(jq -r '.pr_url // empty' "$depf" 2>/dev/null)
         [ -n "$url" ] || continue
-        st=$(gh pr view "$url" --json state -q .state 2>/dev/null)
-        [ -n "$st" ] || st="UNKNOWN"
-        [ "$st" = "MERGED" ] && continue
+        case "$(_dep_pr_merge_state "$url")" in
+            open)   st=OPEN ;;
+            closed) st=CLOSED ;;
+            merged)
+                case "$(_dep_base_check "$job_file" "$depf")" in
+                    yes)        continue ;;
+                    pending|no) st=MERGED_ELSEWHERE ;;
+                    *)          st=UNKNOWN ;;
+                esac ;;
+            *)      st=UNKNOWN ;;
+        esac
         out=$(printf '%s' "$out" | jq -c --arg j "$dep" --arg u "$url" --arg s "$st" \
             '. + [{job_id: $j, pr_url: $u, pr_state: $s}]')
     done
@@ -3055,17 +3068,6 @@ _rf_reconcile_and_record() {
     return 0
 }
 
-# `queued` while any dependency isn't `succeeded`, else `ready`.
-_rf_ready_or_queued() {
-    local dep dep_state
-    for dep in $(jq -r '.depends_on // [] | .[]' "$1"); do
-        dep_state="missing"
-        [ -f "$(_job_path "$dep")" ] && dep_state=$(jq -r .state "$(_job_path "$dep")")
-        if [ "$dep_state" != "succeeded" ]; then echo queued; return; fi
-    done
-    echo ready
-}
-
 # Back off a rate-limited / overloaded job: same tier, `ready` again once
 # `.not_before` passes. No tier, escalation_count, retry_count or
 # auto_retry_count change. Gives up (hold) after MOTHER_BACKOFF_MAX_S.
@@ -3109,7 +3111,7 @@ _rf_backoff() {
     [ -z "$api_status" ] || ra=$(printf '%s' "$detail" | jq -r '.retry_after_s // 0' 2>/dev/null)
     delay=$(mother_backoff_delay "$count" "$ra")
     not_before=$((now + delay))
-    new_state=$(_rf_ready_or_queued "$job_file")
+    new_state=$(_ready_or_queued "$job_file")
     local merged
     merged=$(jq --arg s "$new_state" --argjson nb "$not_before" --argjson now "$now" \
         --argjson no_nb "$([ "$enforce" -eq 1 ] && [ "$ra" -le 0 ] && echo true || echo false)" '
@@ -3143,7 +3145,7 @@ _rf_retry_once() {
         _rf_hold "$id" "$reason" "retry_exhausted" "$detail"
         return 0
     fi
-    local new_state; new_state=$(_rf_ready_or_queued "$job_file")
+    local new_state; new_state=$(_ready_or_queued "$job_file")
     # Replay an operator answer the failed run consumed at spawn.
     local ev replay="null"
     ev=$(_events_path "$id")
@@ -5899,6 +5901,10 @@ mother — background work for Claude Code
 Usage:
   mother add --plan-file PATH --repo NAME --branch BRANCH [options]
                                               (--priority raise|lower|normal: raise is owner-only, at a terminal)
+  mother replace-dep OLD-ID NEW-ID [--dry-run]
+                                              (move the dependents of a replaced job to its replacement:
+                                              queued, awaiting, failed and cancelled ones; ready, running and
+                                              succeeded ones are reported and left. OLD must be finished)
   mother priority ID raise|lower|normal       (queued/ready job; the limiter orders by data class shifted by this.
                                               raise is refused from a worker, an agent session or a non-TTY stdin)
   mother drain [--reason TEXT] [--wait [--timeout SECS]] | --status
@@ -5993,12 +5999,18 @@ Add options:
   --executor local-tmux           (only option in phase 2)
   --max-cost USD
   --depends-on ID[,ID...]  the job stays queued until every dependency has
-                           succeeded AND its PR has merged (a no_pr dependency
-                           needs no merge). Never auto-cancelled: a failed /
-                           cancelled / closed-unmerged / missing dependency
-                           keeps it queued and lists it under `mother status`
-                           needs-attention. `mother force-start ID --ignore-deps` releases a
-                           queued job past its dependency gate.
+                           succeeded AND its work has reached this job's base
+                           branch through a merged PR (a no_pr dependency
+                           needs no merge; a dependency in another repo must
+                           reach that repo's default branch). Never
+                           auto-cancelled: a failed / cancelled /
+                           closed-unmerged / merged-elsewhere / missing
+                           dependency keeps it queued and lists it under
+                           `mother status` needs-attention. `mother force-start ID
+                           --ignore-deps` releases a queued job past its gate.
+  --replaces OLD-ID        this job replaces a cancelled, failed or succeeded one:
+                           move its dependents here (see replace-dep). OLD's own
+                           --depends-on is not copied.
   --title TEXT         (default: the plan's first line, which must be a '# Title'
                        heading; otherwise add is refused unless --title is given)
   --format json|text   (default: text — prints job id only)
@@ -6738,6 +6750,7 @@ main() {
         limiter)           cmd_limiter "$@" ;;
         workers)           cmd_workers "$@" ;;
         priority)          cmd_priority "$@" ;;
+        replace-dep)       cmd_replace_dep "$@" ;;
         force-start)       cmd_force_start "$@" ;;
         drain)             cmd_drain "$@" ;;
         undrain)           cmd_undrain "$@" ;;

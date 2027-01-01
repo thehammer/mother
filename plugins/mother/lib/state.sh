@@ -1398,63 +1398,237 @@ _dep_state() {
 
 : "${MOTHER_DEP_PR_POLL_INTERVAL:=120}"
 
-# _dep_pr_merge_state <pr_url> — echoes merged|open|closed|unknown.
+# ---------- dependency PR state ----------
 #
-# `_promote_ready` runs every daemon tick (MOTHER_POLL_INTERVAL, 2s), so an
-# uncached `gh` call per queued dependent per tick would hammer the API and
-# slow dispatch. Results are cached in $RUNNER_DIR/dep-pr-cache/<sha1 of
-# url>.json as {state, checked_at}: `merged` and `closed` are final and cached
-# permanently; `open` and `unknown` are re-queried once they're older than
-# MOTHER_DEP_PR_POLL_INTERVAL. The gh call is time-bounded. An inconclusive
-# gh (offline, unauthenticated, timeout) yields `unknown` — callers must never
-# release a dependent on it.
-_dep_pr_merge_state() {
-    local url="$1"
-    local cache_dir="$RUNNER_DIR/dep-pr-cache" key cache cstate cat_epoch now
-    key=$(printf '%s' "$url" | shasum 2>/dev/null | cut -d' ' -f1)
-    [ -n "$key" ] || key=$(printf '%s' "$url" | cksum | tr ' ' '_')
-    cache="$cache_dir/$key.json"
-    now=$(date +%s)
+# `_promote_ready` runs every daemon tick (MOTHER_POLL_INTERVAL, 2s), so every
+# GitHub answer is cached in $RUNNER_DIR/dep-pr-cache/<sha1 of key>.json and the
+# cache is read before any call. Final answers are kept for ever; the rest are
+# re-asked once older than MOTHER_DEP_PR_POLL_INTERVAL. Every call is
+# time-bounded, and an inconclusive one (offline, unauthenticated, timeout) is
+# `unknown`: callers must never release, or block, a dependent on it.
 
-    if [ -f "$cache" ]; then
-        cstate=$(jq -r '.state // ""' "$cache" 2>/dev/null)
-        case "$cstate" in
-            merged|closed) echo "$cstate"; return 0 ;;
-        esac
-        cat_epoch=$(_iso_to_epoch "$(jq -r '.checked_at // ""' "$cache" 2>/dev/null)")
-        if [ -n "$cstate" ] && [ $((now - cat_epoch)) -lt "${MOTHER_DEP_PR_POLL_INTERVAL:-120}" ]; then
-            echo "$cstate"
-            return 0
-        fi
-    fi
-
-    local out state="unknown" raw
-    out=$(mktemp "${TMPDIR:-/tmp}/mother-deppr.XXXXXX") || { echo "unknown"; return 0; }
-    if _bounded_run "${MOTHER_GH_TIMEOUT:-10}" "$out" gh pr view "$url" --json state -q .state; then
-        raw=$(tr -d '[:space:]' < "$out" | tr '[:upper:]' '[:lower:]')
-        case "$raw" in merged|open|closed) state="$raw" ;; esac
-    fi
-    rm -f "$out"
-
-    mkdir -p "$cache_dir"
-    _atomic_write "$cache" "$(jq -nc --arg s "$state" --arg t "$(_iso_now)" '{state: $s, checked_at: $t}')"
-    echo "$state"
+_dep_cache_file() {
+    local key
+    key=$(printf '%s' "$1" | shasum 2>/dev/null | cut -d' ' -f1)
+    [ -n "$key" ] || key=$(printf '%s' "$1" | cksum | tr ' ' '_')
+    printf '%s/dep-pr-cache/%s.json' "$RUNNER_DIR" "$key"
 }
 
-# _dep_gate <dep_id> — echoes `satisfied`, `wait:<reason>` or `blocked:<reason>`.
+# _dep_cache_write <file> <json-object> — stamps checked_at.
+_dep_cache_write() {
+    mkdir -p "$RUNNER_DIR/dep-pr-cache"
+    _atomic_write "$1" "$(printf '%s' "$2" | jq -c --arg t "$(_iso_now)" '. + {checked_at: $t}')"
+}
+
+# True while <file> was checked within the poll interval.
+_dep_cache_fresh() {
+    local at
+    at=$(_iso_to_epoch "$(jq -r '.checked_at // ""' "$1" 2>/dev/null)")
+    [ $(( $(date +%s) - ${at:-0} )) -lt "${MOTHER_DEP_PR_POLL_INTERVAL:-120}" ]
+}
+
+# _dep_gh <gh args...> — one bounded gh call; prints its stdout, returns its status.
+_dep_gh() {
+    local out rc=0
+    out=$(mktemp "${TMPDIR:-/tmp}/mother-deppr.XXXXXX") || return 1
+    _bounded_run "${MOTHER_GH_TIMEOUT:-10}" "$out" gh "$@" || rc=$?
+    cat "$out"
+    rm -f "$out"
+    return "$rc"
+}
+
+# _dep_pr_merge_state <pr_url> — echoes merged|open|closed|unknown. The cache
+# record is {state, base, merge_sha, merged_at, checked_at}. `closed` is final;
+# `merged` is final only with its base branch (a record without one, e.g. written
+# by an older Mother, is asked again at once).
+_dep_pr_merge_state() {
+    local url="$1" cache cstate
+    cache=$(_dep_cache_file "$url")
+    if [ -f "$cache" ]; then
+        cstate=$(jq -r 'if .state == "merged" and (.base // "") == "" then "" else .state // "" end' "$cache" 2>/dev/null)
+        case "$cstate" in
+            merged|closed) echo "$cstate"; return 0 ;;
+            "") ;;
+            *) if _dep_cache_fresh "$cache"; then echo "$cstate"; return 0; fi ;;
+        esac
+    fi
+
+    local raw rec=""
+    if raw=$(_dep_gh pr view "$url" --json state,baseRefName,mergeCommit,mergedAt); then
+        rec=$(printf '%s' "$raw" | jq -c '
+            (.state // "" | ascii_downcase) as $s
+            | {state: (if ($s == "merged" and (.baseRefName // "") != "") or $s == "open" or $s == "closed"
+                       then $s else "unknown" end),
+               base: (.baseRefName // ""), merge_sha: (.mergeCommit.oid // ""), merged_at: (.mergedAt // "")}' 2>/dev/null)
+    fi
+    [ -n "$rec" ] || rec='{"state":"unknown"}'
+    _dep_cache_write "$cache" "$rec"
+    printf '%s' "$rec" | jq -r .state
+}
+
+# owner/repo of a pull request url; empty when it isn't one.
+_dep_pr_repo() {
+    printf '%s' "$1" | sed -nE 's#^https?://[^/]+/([^/]+/[^/]+)/pull/[0-9]+.*#\1#p'
+}
+
+# _dep_default_branch <owner/repo> — asked once and cached; fails when unknown.
+_dep_default_branch() {
+    local cache branch="" raw
+    cache=$(_dep_cache_file "default:$1")
+    if [ -f "$cache" ]; then
+        branch=$(jq -r '.branch // ""' "$cache" 2>/dev/null)
+        if [ -z "$branch" ] && _dep_cache_fresh "$cache"; then return 1; fi
+    fi
+    if [ -z "$branch" ]; then
+        raw=$(_dep_gh api "repos/$1") && branch=$(printf '%s' "$raw" | jq -r '.default_branch // ""' 2>/dev/null)
+        _dep_cache_write "$cache" "$(jq -nc --arg b "$branch" '{branch: $b}')"
+    fi
+    [ -n "$branch" ] && printf '%s\n' "$branch"
+}
+
+# _dep_target_branch <dependent-job-file> <dep-record> — the branch the
+# dependency's work has to reach: the dependent's base, or the dependency repo's
+# default branch when the jobs are in different repos or the base names no
+# branch (empty, HEAD, a commit sha). Fails when it can't be determined.
+_dep_target_branch() {
+    local base slug
+    base=$(jq -r '.base_ref // ""' "$1" 2>/dev/null)
+    base="${base#refs/remotes/}"; base="${base#refs/heads/}"; base="${base#origin/}"
+    if [ -n "$base" ] && [ "$base" != "HEAD" ] \
+       && [ "$(jq -r '.repo // ""' "$1")" = "$(jq -r '.repo // ""' "$2")" ] \
+       && ! printf '%s' "$base" | grep -Eq '^[0-9a-f]{7,40}$'; then
+        printf '%s\n' "$base"
+        return 0
+    fi
+    slug=$(_dep_pr_repo "$(jq -r '.pr_url // ""' "$2")")
+    [ -n "$slug" ] || return 1
+    _dep_default_branch "$slug"
+}
+
+# _dep_contains <owner/repo> <sha> <branch> — yes|no|unknown.
+_dep_contains() {
+    local raw rc=0 enc
+    enc=$(jq -rn --arg b "$3" '$b | @uri')
+    raw=$(_dep_gh api "repos/$1/compare/$2...$enc") || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        case "$(printf '%s' "$raw" | jq -r '.status // ""' 2>/dev/null)" in
+            ahead|identical) echo yes ;;
+            behind|diverged) echo no ;;
+            *)               echo unknown ;;
+        esac
+    elif [ "$(printf '%s' "$raw" | jq -r '.status // ""' 2>/dev/null)" = "404" ]; then
+        echo no     # gh prints the error body on stdout
+    else
+        echo unknown
+    fi
+}
+
+# Bounds on following a merged PR's work towards the target branch.
+_DEP_CHAIN_STEPS=5
+_DEP_CHAIN_MAX_PRS=20
+
+# _dep_walk_chain <owner/repo> <target> <pr-number> <base> <merge_sha> <merged_at>
+# The work merged into <base>, which is not <target>. Is it in <target> anyway,
+# or was it carried there by a later PR from <base> (and so on)? Breadth-first
+# over those PRs, never the same one twice.
+#   yes      it is there
+#   pending  an open PR could still carry it
+#   unknown  a lookup failed
+#   no       nothing will carry it
+_dep_walk_chain() {
+    local slug="$1" target="$2"
+    local sep=$'\037' seen=" $3 " i=0 open=0 unknown=0
+    local queue
+    queue=("$4$sep$5$sep$6$sep""0")
+    while [ "$i" -lt "${#queue[@]}" ]; do
+        local base sha at depth raw kids num kbase ksha kat
+        IFS="$sep" read -r base sha at depth <<< "${queue[$i]}"
+        i=$((i + 1))
+        if [ -n "$sha" ]; then
+            case "$(_dep_contains "$slug" "$sha" "$target")" in
+                yes)     echo yes; return 0 ;;
+                unknown) unknown=1 ;;
+            esac
+        fi
+        [ "$depth" -lt "$_DEP_CHAIN_STEPS" ] || continue
+        if ! raw=$(_dep_gh pr list --repo "$slug" --head "$base" --state all --limit 50 \
+                --json number,url,state,baseRefName,mergeCommit,mergedAt,isCrossRepository,headRefName) \
+           || ! kids=$(printf '%s' "$raw" | jq -r --arg at "$at" '
+                .[] | select(.isCrossRepository != true)
+                | if .state == "OPEN" then "open"
+                  elif .state == "MERGED" and $at != "" and (.mergedAt // "") > $at then
+                    [(.number | tostring), .baseRefName, (.mergeCommit.oid // ""), .mergedAt] | join("\u001f")
+                  else empty end' 2>/dev/null); then
+            unknown=1
+            continue
+        fi
+        while IFS="$sep" read -r num kbase ksha kat; do
+            case "$num" in
+                "")   continue ;;
+                open) open=1; continue ;;
+            esac
+            case "$seen" in *" $num "*) continue ;; esac
+            seen="$seen$num "
+            [ "$kbase" != "$target" ] || { echo yes; return 0; }
+            [ "${#queue[@]}" -ge "$_DEP_CHAIN_MAX_PRS" ] || queue+=("$kbase$sep$ksha$sep$kat$sep$((depth + 1))")
+        done <<< "$kids"
+    done
+    if [ "$open" -eq 1 ]; then echo pending
+    elif [ "$unknown" -eq 1 ]; then echo unknown
+    else echo no
+    fi
+}
+
+# _dep_reached_branch <pr-url> <target> — has a MERGED PR's work reached
+# <target>? yes|pending|no|unknown. Reads the record _dep_pr_merge_state cached;
+# the answer is cached per (PR, target), `yes` for ever.
+_dep_reached_branch() {
+    local url="$1" target="$2" pr cache result slug
+    pr=$(_dep_cache_file "$url")
+    [ "$(jq -r '.base // ""' "$pr" 2>/dev/null)" != "$target" ] || { echo yes; return 0; }
+    cache=$(_dep_cache_file "reach:$url|$target")
+    if [ -f "$cache" ]; then
+        result=$(jq -r '.result // ""' "$cache" 2>/dev/null)
+        if [ "$result" = "yes" ] || { [ -n "$result" ] && _dep_cache_fresh "$cache"; }; then
+            echo "$result"; return 0
+        fi
+    fi
+    slug=$(_dep_pr_repo "$url")
+    if [ -n "$slug" ]; then
+        local base sha at
+        base=$(jq -r '.base // ""' "$pr"); sha=$(jq -r '.merge_sha // ""' "$pr"); at=$(jq -r '.merged_at // ""' "$pr")
+        result=$(_dep_walk_chain "$slug" "$target" "${url##*/}" "$base" "$sha" "$at")
+    else
+        result=unknown
+    fi
+    _dep_cache_write "$cache" "$(jq -nc --arg r "$result" '{result: $r}')"
+    echo "$result"
+}
+
+# _dep_base_check <dependent-job-file> <dep-record> — _dep_reached_branch for a
+# dependency whose PR is merged, against the dependent's target branch.
+_dep_base_check() {
+    local target
+    target=$(_dep_target_branch "$1" "$2") || { echo unknown; return 0; }
+    _dep_reached_branch "$(jq -r '.pr_url // ""' "$2")" "$target"
+}
+
+# _dep_gate <dep_id> <dependent-job-file> — echoes `satisfied`, `wait:<reason>`
+# or `blocked:<reason>`.
 #
-# A dependency is satisfied when it is `succeeded` AND its PR has merged (or it
-# is a no_pr job, which has nothing to merge). A job reaches `succeeded` as
-# soon as it OPENS a PR, so gating on state alone started dependents from a
-# base that didn't yet contain their parent's work.
-#   wait:*    will resolve on its own (dependency still running, PR open, gh
-#             inconclusive)
-#   blocked:* needs the operator (mother force-start / cancel); the dependent
-#             stays `queued` and is NEVER auto-cancelled. Re-evaluated every
-#             tick, so e.g. an escalation re-queueing a failed dependency
-#             turns blocked:dep_failed back into wait.
+# A dependency is satisfied when it is `succeeded` AND its work has reached the
+# branch the dependent builds on (or it is a no_pr job, which has nothing to
+# merge). A job reaches `succeeded` as soon as it OPENS a PR, and a merged PR
+# may have merged into some other branch, so neither alone is enough. Without
+# the dependent's job file a merged PR is never `satisfied`.
+#   wait:*    will resolve on its own (dependency still running, PR open, the
+#             work on its way, gh inconclusive)
+#   blocked:* needs the operator (mother replace-dep / force-start / cancel);
+#             the dependent stays `queued` and is NEVER auto-cancelled.
+#             Re-evaluated every tick, so e.g. an escalation re-queueing a failed
+#             dependency turns blocked:dep_failed back into wait.
 _dep_gate() {
-    local dep="$1" rec
+    local dep="$1" dependent="${2:-}" rec
     rec=$(_dep_record "$dep")
     [ -n "$rec" ] || { echo "blocked:dep_missing"; return 0; }
 
@@ -1476,16 +1650,43 @@ _dep_gate() {
     [ -n "$pr_url" ] || { echo "blocked:dep_no_pr_url"; return 0; }
 
     case "$(_dep_pr_merge_state "$pr_url")" in
-        merged) echo "satisfied" ;;
-        open)   echo "wait:pr_open" ;;
-        closed) echo "blocked:pr_closed_unmerged" ;;
-        *)      echo "wait:pr_state_unknown" ;;
+        open)   echo "wait:pr_open"; return 0 ;;
+        closed) echo "blocked:pr_closed_unmerged"; return 0 ;;
+        merged) ;;
+        *)      echo "wait:pr_state_unknown"; return 0 ;;
     esac
+    [ -f "$dependent" ] || { echo "wait:pr_state_unknown"; return 0; }
+
+    case "$(_dep_base_check "$dependent" "$rec")" in
+        yes)     echo "satisfied" ;;
+        pending) echo "wait:merged_to_other_branch" ;;
+        no)      echo "blocked:merged_to_other_branch" ;;
+        *)       echo "wait:pr_state_unknown" ;;
+    esac
+}
+
+# _dep_other_branch_detail <dependent-job-file> <dep_id> <wait|blocked> —
+# {merged_into, expected_base, message} for a merged_to_other_branch gate. The
+# message is the one text every surface shows. Reads only what the gate cached.
+_dep_other_branch_detail() {
+    local rec url into target msg
+    rec=$(_dep_record "$2")
+    url=$(jq -r '.pr_url // ""' "$rec")
+    into=$(jq -r '.base // ""' "$(_dep_cache_file "$url")" 2>/dev/null)
+    target=$(_dep_target_branch "$1" "$rec")
+    msg="PR #${url##*/} merged into $into, not $target."
+    if [ "$3" = "blocked" ]; then
+        msg="$msg Merge $into into $target, or run: mother force-start $(jq -r .id "$1") --ignore-deps"
+    else
+        msg="$msg Waiting for that branch to reach $target."
+    fi
+    jq -nc --arg i "$into" --arg e "$target" --arg m "$msg" '{merged_into: $i, expected_base: $e, message: $m}'
 }
 
 # Promote queued jobs to ready once every dependency's gate is `satisfied`.
 # Otherwise record the FIRST unsatisfied dependency on the job as `dep_wait`
-# ({dep_id, status: wait|blocked, reason, pr_url, checked_at}). dep_wait and
+# ({dep_id, status: wait|blocked, reason, pr_url, checked_at}, plus
+# {merged_into, expected_base, message} for merged_to_other_branch). dep_wait and
 # its dependency_waiting / dependency_blocked event are written only when
 # dep_id/status/reason change — never every tick. Never cancels anything.
 _promote_ready() {
@@ -1502,13 +1703,16 @@ _promote_ready() {
         [ "$(jq -r '.force_ignore_deps // false' "$f")" = "true" ] && forced=1
         if [ "$forced" -eq 0 ]; then
             for dep in $(echo "$deps" | jq -r '.[]'); do
-                local gate; gate=$(_dep_gate "$dep")
+                local gate; gate=$(_dep_gate "$dep" "$f")
                 if [ "$gate" != "satisfied" ]; then
                     blocked=1; first_dep="$dep"; first_gate="$gate"
                     break
                 fi
             done
         fi
+        # The gates can spend seconds in gh: drop this pass if the job was
+        # cancelled or its dependencies moved (mother replace-dep) meanwhile.
+        [ "$(jq -r .state "$f")|$(jq -c '.depends_on' "$f")" = "queued|$deps" ] || continue
         if [ "$blocked" -eq 1 ]; then
             local g_status="${first_gate%%:*}" g_reason="${first_gate#*:}"
             local cur
@@ -1521,6 +1725,10 @@ _promote_ready() {
                 wait_obj=$(jq -nc --arg d "$first_dep" --arg s "$g_status" --arg r "$g_reason" \
                     --arg pr "$dep_pr_url" --arg t "$(_iso_now)" \
                     '{dep_id: $d, status: $s, reason: $r, pr_url: $pr, checked_at: $t}')
+                if [ "$g_reason" = "merged_to_other_branch" ]; then
+                    wait_obj=$(printf '%s' "$wait_obj" | jq -c \
+                        --argjson x "$(_dep_other_branch_detail "$f" "$first_dep" "$g_status")" '. + $x')
+                fi
                 _job_update "$id" ".dep_wait = $wait_obj"
                 if [ "$g_status" = "blocked" ]; then
                     _append_event "$id" "dependency_blocked" "$wait_obj"
