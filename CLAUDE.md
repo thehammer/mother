@@ -117,7 +117,7 @@ for display and routing.
 
 | state | activity | meaning |
 |---|---|---|
-| `queued` | — | waiting on dependencies — each dependency must be `succeeded` **and** its PR merged (or be a `no_pr` job). A `queued` job with `dep_wait.status == "blocked"` is never auto-cancelled; it shows under `mother status` needs-attention (see "Operator attention and notifications") |
+| `queued` | — | waiting on dependencies — each dependency must be `succeeded` **and** its work merged into this job's base (or be a `no_pr` job). A `queued` job with `dep_wait.status == "blocked"` is never auto-cancelled; it shows under `mother status` needs-attention (see "Operator attention and notifications") |
 | `ready` | — | runnable, waiting for daemon slot |
 | `ready` | `cody_rework` | re-queued for a second Cody attempt after an adherence fail (the daemon sets this; the worker has not started yet) |
 | `running` | (none) | Cody running (first attempt) |
@@ -178,7 +178,7 @@ Escalation bumps the job up this ladder (cap: 2 escalations):
 | `expect_branch_mismatch` | bool | Set by `expect_branch_mismatch: true` in the plan YAML block, or `mother add --expect-branch-mismatch`. Declares that the worker is deliberately targeting a branch other than the assigned one (e.g. landing more commits on an existing open PR) — a mismatching PR head branch is accepted without the commit-containment check. Default `false`. |
 | `actual_branch` | string | Set when the captured/accepted PR's head branch differs from the job's assigned `branch` (a branch-name mismatch that PR detection accepted via `expect_branch_mismatch` or commit-containment, or that `mother reconcile` adopted). Absent when the PR's head branch matches `branch`. |
 | `resume_not_yet_acted_on` | bool | Sticky audit flag. Set when an idle-timeout continuation is queued for a job that was resumed with an operator answer but has no commit postdating that resume. Never cleared automatically; surfaced by `mother status` as `[RESUME-MAY-BE-UNAPPLIED]`. |
-| `dep_wait` | object | Set on a `queued` job that isn't promotable yet: `{dep_id, status: "wait"\|"blocked", reason, pr_url, checked_at}` for the first unsatisfied dependency. Written only when `dep_id`/`status`/`reason` change. Cleared on promotion. `blocked` (dependency failed/cancelled/missing, PR closed unmerged, no PR url) never auto-cancels the job; it appears under needs-attention and `mother force-start <id>` releases it. |
+| `dep_wait` | object | Set on a `queued` job that isn't promotable yet: `{dep_id, status: "wait"\|"blocked", reason, pr_url, checked_at}` for the first unsatisfied dependency. For `merged_to_other_branch` it also has `merged_into`, `expected_base` and `message` (the text every surface shows). Written only when `dep_id`/`status`/`reason` change. Cleared on promotion and by `mother replace-dep`. `blocked` (dependency failed/cancelled/missing, PR closed unmerged, no PR url, merged into a branch that nothing will carry to the base) never auto-cancels the job; it appears under needs-attention and `mother force-start <id>` releases it. |
 | `awaiting_notify` | object | `{episode, first_seen_at, count, last_notified_at}` — the push-notification bookkeeping for an `awaiting` job (see "Operator attention and notifications"). Cleared when the job leaves `awaiting`. |
 | `needs_attention` | object | Producer-agnostic flag `{reason, note, since}`. Anything that holds a job for the operator sets it; Mother renders it as a `job_flagged` needs-attention item. This repo adds no producer. |
 | `origin` | object | Provenance captured at `mother add` time: `{project, cwd, session, enqueued_by, label, focus?, focus_name?}`. `project` = basename of the enqueuing cwd's git toplevel, or the `--origin-project` override; `session` = `--origin-session` → `$MOTHER_ORIGIN_SESSION` → `$CLAUDE_SESSION_ID` → `""`. `focus` (Nostromo focus tag, `[A-Za-z0-9._-]{1,128}`, invalid values dropped with a warning) = `--origin-focus` → `$MOTHER_ORIGIN_FOCUS` → `$NOSTROMO_FOCUS_TAG` → `$NOSTROMO_PTY_ID`; `focus_name` (cleaned, ≤120 chars) = `--origin-focus-name` → `$MOTHER_ORIGIN_FOCUS_NAME`, stored only when a focus is. Both keys are absent when unset; archived jobs lose `origin_focus`. `mother events` adds `origin_focus` to each event of a job with a focus, and the hook skips the current focus's own jobs. Surfaced as `mother list`'s ORIGIN column, filtered by `mother list --project`/`--label`, and rendered by `mother status`'s `=== origin ===` block. |
@@ -237,7 +237,7 @@ All background behaviours can be disabled without redeploying:
 - `MOTHER_ATTENTION_INTERVAL=N` — seconds between daemon refreshes of `$MOTHER_ROOT/attention.json`, the file the statusline and `mother list` footer read (default: 60).
 - `MOTHER_STATUS_LINES_INTERVAL=N` — seconds between daemon refreshes of `$RUNNER_DIR/status-lines.json` (default: 15), the per-job status objects the broker overlays onto its records.
 - `MOTHER_SUPERVISOR_OUTLIVE_WARN_S=N` — seconds a live supervisor may outlive its job's non-`running` state before the status line carries `⚠ supervisor has outlived…` and the `supervisor_outlived` needs-attention item appears (default: 600).
-- `MOTHER_DEP_PR_POLL_INTERVAL=N` — seconds between re-checks of a `--depends-on` dependency's PR merge state (default: 120). `merged`/`closed` results are cached permanently; `open`/`unknown` are re-queried after this interval.
+- `MOTHER_DEP_PR_POLL_INTERVAL=N` — seconds between re-checks of a `--depends-on` dependency's PR merge state (default: 120). `closed`, `merged` (with its base branch) and "reached the base" are cached permanently; everything else is re-queried after this interval.
 - `MOTHER_NOTIFY_ENABLED=0` — disable the `awaiting` push notifications (default: `1`).
 - `MOTHER_NOTIFY_TRANSPORT=auto|terminal-notifier|osascript|command|none` — how pushes are delivered (default: `auto`).
 - `MOTHER_NOTIFY_COMMAND=PATH` — program run as `PATH TITLE BODY JOB_ID` when the transport is `command` (the swap point for off-box delivery).
@@ -560,17 +560,38 @@ non-terminal jobs plus terminal ones with a live supervisor) every `MOTHER_STATU
 `MOTHER_SUPERVISOR_OUTLIVE_WARN_S` after its job left `running` adds `⚠ supervisor has outlived the job's <state> state by
 Xm` to the text and raises `supervisor_outlived`.
 
-**Merge-gated `--depends-on`.** `_promote_ready` (`lib/state.sh`) releases a
-`queued` job only when `_dep_gate` says every dependency is `satisfied`:
-`succeeded` **and** its PR merged (or a `no_pr` job). Gate results are
-`satisfied`, `wait:<reason>` (dependency still in flight, PR open, `gh`
-inconclusive) or `blocked:<reason>` (failed / cancelled / missing dependency,
-PR closed unmerged, no PR url). PR state is cached in
-`$RUNNER_DIR/dep-pr-cache/` (`merged`/`closed` forever; `open`/`unknown` for
-`MOTHER_DEP_PR_POLL_INTERVAL`). Blocked dependents stay `queued` — Mother never
-auto-cancels them — and `mother force-start <id>` bypasses the gate. Events:
+**Base-gated `--depends-on`.** `_promote_ready` (`lib/state.sh`) releases a
+`queued` job only when `_dep_gate <dep> <dependent-job-file>` says every dependency
+is `satisfied`: `succeeded` **and** its work has reached the dependent's base (or a
+`no_pr` job). The target is the dependent's `base_ref` without `origin/`; across
+repos, or when `base_ref` names no branch, it is the dependency repo's default
+branch. A merged PR reaches it when its base is the target, the target contains the
+merge commit, or a later merged PR from that base carries it there (at most
+`_DEP_CHAIN_STEPS` = 5 steps, forks ignored, never one PR twice). Gate results are
+`satisfied`, `wait:<reason>` (dependency still in flight, PR open,
+`merged_to_other_branch` with an open PR from that branch, `gh` inconclusive) or
+`blocked:<reason>` (failed / cancelled / missing dependency, PR closed unmerged, no
+PR url, `merged_to_other_branch` with nothing to carry it). Without the dependent's
+job file a merged PR is never `satisfied`. Answers are cached in
+`$RUNNER_DIR/dep-pr-cache/` and read before any `gh` call (bounded by
+`MOTHER_GH_TIMEOUT`). Blocked dependents stay `queued` — Mother never auto-cancels
+them — and `mother force-start <id> --ignore-deps` bypasses the gate. Events:
 `dependency_waiting`, `dependency_blocked` (both only on change) and
-`dependency_satisfied`. `mother retry`'s own ready/queued decision is unchanged.
+`dependency_satisfied`. `mother retry`, `mother escalate` and failure routing put a
+job with any dependency back to `queued` (`_ready_or_queued`), never straight to
+`ready`, so this one gate decides on the next tick; `retry` keeps the job id.
+`_rf_unmerged_deps` reports a PR merged elsewhere as `MERGED_ELSEWHERE`.
+
+**Replaced jobs (`lib/replace-dep.sh`).** `mother replace-dep <old> <new> [--dry-run]`
+and `mother add --replaces <old>` rewrite `depends_on` in the `queued`, `awaiting`,
+`failed` and `cancelled` jobs naming `<old>` (one job lock at a time, state re-read
+under it); `ready`/`running`/`succeeded` ones are reported, never pulled back.
+Validation comes first (and before `add` writes anything): `<old>` finished, or
+absent but still named; `<new>` exists and is not `failed`/`cancelled`; no cycle.
+Nothing is matched by branch or title, and the old job's own `depends_on`, plan and
+settings are not copied. Job keys `replaced_by` / `replaces` (live records only);
+events `dependency_replaced {from, to, by}` and `job_replaced {to, moved}`.
+`add --depends-on` of a replaced job only warns.
 
 **Awaiting pushes.** `_notify_awaiting` (`bin/mother-runner`) pushes one
 notification when a job first enters `awaiting` for a non-`quota_*` reason

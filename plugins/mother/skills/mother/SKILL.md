@@ -67,7 +67,8 @@ mother logs <id> --follow
 
 # Mutations
 mother cancel <id>
-mother retry <id>
+mother retry <id>                                 # same job id, so dependents follow
+mother replace-dep <old-id> <new-id> [--dry-run]  # move dependents to a replacement job
 
 # Archive finished jobs
 mother archive <id> [--dry-run]                   # one terminal-state job (ignores age; runs teardown when eligible, e.g. once its PR is merged)
@@ -132,6 +133,12 @@ Claude can keep working in the interactive session; state changes (succeeded,
 pr_opened, failed) surface via the UserPromptSubmit hook in the next turn.
 
 ## Useful details
+
+- **Redoing a cancelled job under a new id:** use `mother add --replaces <old-id> ...`
+  so the jobs that `--depends-on` it move to the new one. If the replacement is already
+  added, run `mother replace-dep <old-id> <new-id>`.
+- **`--depends-on` is met only when the dependency's work reaches this job's base
+  branch.** A PR merged into another branch keeps the dependent queued.
 
 - **Isolation default is `worktree`.** Use `--isolation main-dir` only when the
   work genuinely has to happen in the main checkout (e.g. you can't run more
