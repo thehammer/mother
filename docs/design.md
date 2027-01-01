@@ -782,6 +782,12 @@ Each maps onto an existing `state` (C4); `paused_reason` is an existing key.
 | `gate_hold` | `awaiting` | `gate_hold` | gate attempts exhausted, a decision is open |
 | `review_hold` | `awaiting` | `review_hold` | human-blocking finding or wave cycle cap, a decision is open |
 
+**Gates run once, by Mother.** The worker tests only its own change; it does not run the gates. Both gate modes
+give a red blocking gate back to the worker's session (`gating` → `gate_fix` → `gating`, event
+`gate_fix_started`), up to `max_attempts`. Enforce mode also keeps the PR a draft and opens `gate_hold` when the
+attempts run out. Observe mode never touches the PR and never holds: the job ends with `gates.status: failed`.
+Observe has no fix turn under conservative posture, for pipeline jobs or with `MOTHER_GATES_OBSERVE_FIX=0`.
+
 ### New job keys
 
 All optional; absent until the producing feature runs. Existing keys keep their types.

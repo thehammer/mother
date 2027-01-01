@@ -5,7 +5,9 @@
 # base ref's .mother/crew.yml) gets its gates run by `mother-run-job` once the
 # worker is done and the run is heading for success — BEFORE the terminal
 # transition and before the main-dir stash restore / lock release. Observe mode
-# only records: it never changes the job's state, failure_reason, PR or prompt.
+# never changes the job's state, failure_reason or PR. A red blocking gate does
+# get the worker a same-session fix turn (gates_enforce.bats covers that loop);
+# tests here that are about a single recorded pass set MOTHER_GATES_OBSERVE_FIX=0.
 #
 # Observable contract asserted here (job JSON, events, status/list output, side
 # files, contract-check.sh) — not how mother-run-job is wired internally:
@@ -36,7 +38,7 @@ GL_MARKER_CMD="printf 'GATE_%s_%s\\n' MARKER c0ffee; exit 1"
 
 setup() {
     setup_mother_env
-    unset MOTHER_GATES_ENABLED MOTHER_PHI_REPOS MOTHER_JOB_ID GL_MODE GL_MAX GL_BUDGET
+    unset MOTHER_GATES_ENABLED MOTHER_GATES_OBSERVE_FIX MOTHER_PHI_REPOS MOTHER_JOB_ID GL_MODE GL_MAX GL_BUDGET
     export MOTHER_POSTURE_ENABLED=0
     export MOTHER_IDLE_REAP_SECONDS=120
     export MOTHER_RESULT_GRACE_SECONDS=120
@@ -275,6 +277,7 @@ _gl_assert_ungated() {
 }
 
 @test "observe: .gates carries mode, effective_mode, attempt, max_attempts, head_sha, posture and timestamps" {
+    export MOTHER_GATES_OBSERVE_FIX=0
     _gl_job g-b2 ".crew = $(_gl_crew "$(_gl_check ok 'true')" "$(_gl_check bad 'exit 1')")"
     _gl_run g-b2
     [ "$(_gl_job_json g-b2 '.gates.mode')" = "observe" ]
@@ -290,6 +293,7 @@ _gl_assert_ungated() {
 }
 
 @test "observe: emits gates_started, then one gate_result per result, then gates_completed, all before the job is declared succeeded" {
+    export MOTHER_GATES_OBSERVE_FIX=0
     _gl_job g-b3 ".crew = $(_gl_crew "$(_gl_check ok 'true')" "$(_gl_check bad 'exit 1')")"
     _gl_run g-b3
     jq -s -e '
@@ -381,6 +385,7 @@ _gl_assert_ungated() {
 # (c) mother status / mother list; output text never leaks into JSON
 
 @test "mother status shows a gates section before origin, with a failing gate's excerpt" {
+    export MOTHER_GATES_OBSERVE_FIX=0
     _gl_job g-c1 ".crew = $(_gl_crew "$(_gl_check ok 'true')" "$(_gl_check bad "$GL_MARKER_CMD")")"
     _gl_run g-c1
     run mother status g-c1
@@ -547,6 +552,7 @@ CLAUDE
 
 @test "a worker reaped after its result event still gets gated and the job succeeds" {
     export MOTHER_RESULT_GRACE_SECONDS=1
+    export MOTHER_GATES_OBSERVE_FIX=0
     _gl_job g-f5 ".crew = $(_gl_crew "$(_gl_check ok 'true')" "$(_gl_check bad 'exit 1')")"
     # A worker that reports its result and then refuses to exit.
     cat > "$_MOCK_BIN/claude" <<'CLAUDE'
@@ -578,6 +584,7 @@ CLAUDE
 }
 
 @test "a PR job whose branch head was never pushed fails the pushed pre-check (gates never run against an unshipped commit)" {
+    export MOTHER_GATES_OBSERVE_FIX=0
     _gl_job g-g2 ".crew = $(_gl_crew "$(_gl_check ok 'true')")"
     export GL_NO_PUSH=1
     _gl_run g-g2
@@ -707,6 +714,8 @@ CLAUDE
     [ "$(_gl_job_json "$id" '.gates.mode')" = "observe" ]
     [ "$(_gl_job_json "$id" '.gates.max_attempts')" = "2" ]
     [ "$(_gl_job_json "$id" '.gates.status')" = "failed" ]
+    # Still red after the one fix turn max_attempts 2 allows.
+    [ "$(_gl_job_json "$id" '.gates.attempt')" = "2" ]
     [ "$(_gl_result "$id" fast result)" = "passed" ]
     [ "$(_gl_result "$id" nope result)" = "failed" ]
     [ "$(_gl_result "$id" nope exit_code)" = "3" ]

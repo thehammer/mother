@@ -121,7 +121,8 @@ Use lower tiers only for trivially small, well-scoped tasks.
 - **`gates: {max_attempts: N}`** (integer 1-5): how many times the worker may fix failing gates before
   Mother holds the job with options. The gates themselves are defined in `.mother/crew.yml`, never in the
   plan. If the repo documents a toolchain guard or an offload route (a sandbox, `make ci-remote`), name it
-  in the plan, because a gate command has to use it.
+  in the plan, because a gate command has to use it. In a repo with gates, name targeted tests in the
+  acceptance criteria, not the full suite or `mother gates run`: Mother runs the gates itself.
 - **`expect_branch_mismatch: true`** when the job pushes more commits to an existing PR branch; **`no_pr: true`**
   for a job that deliberately opens no PR (it still needs at least one commit on the branch).
 - **`deliverable: local`** (top-level key, next to `suggested_config`, not inside it) for a plan whose product lives
