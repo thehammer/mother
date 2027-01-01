@@ -1523,9 +1523,10 @@ _dep_contains() {
     fi
 }
 
-# Bounds on following a merged PR's work towards the target branch.
+# Bounds on following a merged PR's work towards the target branch. The walk runs
+# in the daemon's tick, so they also bound its gh calls (2 per PR followed).
 _DEP_CHAIN_STEPS=5
-_DEP_CHAIN_MAX_PRS=20
+_DEP_CHAIN_MAX_PRS=10
 
 # _dep_walk_chain <owner/repo> <target> <pr-number> <base> <merge_sha> <merged_at>
 # The work merged into <base>, which is not <target>. Is it in <target> anyway,
@@ -1537,7 +1538,7 @@ _DEP_CHAIN_MAX_PRS=20
 #   no       nothing will carry it
 _dep_walk_chain() {
     local slug="$1" target="$2"
-    local sep=$'\037' seen=" $3 " i=0 open=0 unknown=0
+    local sep=$'\037' seen=" $3 " i=0 open=0 unknown=0 listed=()
     local queue
     queue=("$4$sep$5$sep$6$sep""0")
     while [ "$i" -lt "${#queue[@]}" ]; do
@@ -1551,6 +1552,14 @@ _dep_walk_chain() {
             esac
         fi
         [ "$depth" -lt "$_DEP_CHAIN_STEPS" ] || continue
+        # A branch already listed for an earlier merge time has nothing new to
+        # offer (e.g. many release PRs from one branch).
+        local l done_already=0
+        for l in ${listed[@]+"${listed[@]}"}; do
+            if [ "${l%%$sep*}" = "$base" ] && ! [[ "${l#*$sep}" > "$at" ]]; then done_already=1; break; fi
+        done
+        [ "$done_already" -eq 0 ] || continue
+        listed+=("$base$sep$at")
         if ! raw=$(_dep_gh pr list --repo "$slug" --head "$base" --state all --limit 50 \
                 --json number,url,state,baseRefName,mergeCommit,mergedAt,isCrossRepository,headRefName) \
            || ! kids=$(printf '%s' "$raw" | jq -r --arg at "$at" '
@@ -1610,6 +1619,11 @@ _dep_reached_branch() {
 _dep_base_check() {
     local target
     target=$(_dep_target_branch "$1" "$2") || { echo unknown; return 0; }
+    # Stacked on the dependency's own branch: its work is there by definition.
+    if [ "$(jq -r '.repo // ""' "$1")" = "$(jq -r '.repo // ""' "$2")" ] \
+       && [ "$(jq -r '.actual_branch // .branch // ""' "$2")" = "$target" ]; then
+        echo yes; return 0
+    fi
     _dep_reached_branch "$(jq -r '.pr_url // ""' "$2")" "$target"
 }
 
@@ -1683,6 +1697,15 @@ _dep_other_branch_detail() {
     jq -nc --arg i "$into" --arg e "$target" --arg m "$msg" '{merged_into: $i, expected_base: $e, message: $m}'
 }
 
+# _promote_commit <id> <evaluated-depends-on>: queued -> ready, under the job
+# lock and only if the job is still what the gates were evaluated for, so a
+# concurrent cancel or replace-dep is never overwritten.
+_promote_commit() {
+    [ "$(jq -r .state "$(_job_path "$1")")|$(jq -c '.depends_on' "$(_job_path "$1")")" = "queued|$2" ] || return 1
+    _job_update "$1" 'del(.dep_wait)'
+    _job_transition "$1" ready '{}'
+}
+
 # Promote queued jobs to ready once every dependency's gate is `satisfied`.
 # Otherwise record the FIRST unsatisfied dependency on the job as `dep_wait`
 # ({dep_id, status: wait|blocked, reason, pr_url, checked_at}, plus
@@ -1740,8 +1763,7 @@ _promote_ready() {
         fi
         if [ "$blocked" -eq 0 ]; then
             local had_deps; had_deps=$(echo "$deps" | jq 'length')
-            _job_update "$id" 'del(.dep_wait)'
-            _job_transition "$id" ready '{}'
+            _with_lock "$(_job_path "$id")" _promote_commit "$id" "$deps" || continue
             if [ "$forced" -eq 1 ]; then
                 _append_event "$id" "dependency_gate_bypassed" \
                     "$(jq -nc --argjson d "$deps" '{dep_ids: $d, by: "force_start_ignore_deps"}')"

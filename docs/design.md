@@ -277,7 +277,8 @@ its work has reached the branch the dependent builds on (`no_pr` jobs and local 
 - The target branch is the dependent's `base_ref` without `origin/`. When the two jobs are in different repos, or
   `base_ref` names no branch (empty, `HEAD`, a commit sha), it is the dependency repo's default branch.
 - A merged PR meets it when its base is the target, or the target contains the merge commit, or a later merged PR
-  from its base carries it there (followed at most five steps; forks ignored). While an open PR could still carry it
+  from its base carries it there (followed at most five steps and ten PRs; forks ignored), or the target is the
+  dependency's own branch. While an open PR could still carry it
   the job waits (`wait:merged_to_other_branch`), otherwise it is `blocked:merged_to_other_branch`.
 - A `gh` failure is always `wait:pr_state_unknown`. Answers are cached under `$RUNNER_DIR/dep-pr-cache/`: met and
   closed for ever, the rest for `MOTHER_DEP_PR_POLL_INTERVAL`. A cached `merged` record with no base is asked again.

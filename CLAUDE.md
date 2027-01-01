@@ -567,7 +567,9 @@ is `satisfied`: `succeeded` **and** its work has reached the dependent's base (o
 repos, or when `base_ref` names no branch, it is the dependency repo's default
 branch. A merged PR reaches it when its base is the target, the target contains the
 merge commit, or a later merged PR from that base carries it there (at most
-`_DEP_CHAIN_STEPS` = 5 steps, forks ignored, never one PR twice). Gate results are
+`_DEP_CHAIN_STEPS` = 5 steps and `_DEP_CHAIN_MAX_PRS` = 10 PRs, forks ignored,
+never one PR twice). A dependent whose base is the dependency's own branch is
+met once that PR merges. Gate results are
 `satisfied`, `wait:<reason>` (dependency still in flight, PR open,
 `merged_to_other_branch` with an open PR from that branch, `gh` inconclusive) or
 `blocked:<reason>` (failed / cancelled / missing dependency, PR closed unmerged, no
@@ -579,7 +581,9 @@ them — and `mother force-start <id> --ignore-deps` bypasses the gate. Events:
 `dependency_waiting`, `dependency_blocked` (both only on change) and
 `dependency_satisfied`. `mother retry`, `mother escalate` and failure routing put a
 job with any dependency back to `queued` (`_ready_or_queued`), never straight to
-`ready`, so this one gate decides on the next tick; `retry` keeps the job id.
+`ready`, so this one gate decides on the next tick; `retry` keeps the job id. A
+`force-start --ignore-deps` does not survive that (`failed` clears it): an unmet
+job shows as `dep_wait` again and needs the override again.
 `_rf_unmerged_deps` reports a PR merged elsewhere as `MERGED_ELSEWHERE`.
 
 **Replaced jobs (`lib/replace-dep.sh`).** `mother replace-dep <old> <new> [--dry-run]`

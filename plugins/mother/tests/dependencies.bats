@@ -1133,3 +1133,30 @@ _failed_child() {
     assert_job_field job-r '.backoff_first_at' "$first"
     assert_job_field job-r '.backoff_count' "1"
 }
+
+# ---------------------------------------------------------------------------
+# edge cases of the base gate
+
+@test "base gate: a dependent stacked on the dependency's own branch is released once it merges" {
+    make_job dep-a succeeded ".pr_url = \"$(gh_url 90)\" | .branch = \"feat/a\""
+    make_job child queued '.depends_on = ["dep-a"] | .base_ref = "origin/feat/a"'
+    gh_fix_pr 90 MERGED main
+
+    run _st "_promote_ready"
+    assert_job_field child '.state' "ready"
+}
+
+@test "base gate: many later PRs from one branch cost one pr list for it and a bounded number of calls" {
+    make_job dep-a succeeded ".pr_url = \"$(gh_url 91)\""
+    make_job child queued '.depends_on = ["dep-a"] | .base_ref = "origin/feat/epic"'
+    gh_fix_pr 91 MERGED main "2026-09-10T12:00:00Z"
+    local n
+    for n in $(seq 200 224); do
+        gh_fix_head main "$n" MERGED production "2026-09-12T12:00:00Z"
+    done
+
+    run _st "_promote_ready"
+    assert_job_field child '.dep_wait.reason' "merged_to_other_branch"
+    [ "$(grep -c '^pr list .*--head production ' "$MOTHER_ROOT/gh-calls")" -eq 1 ]
+    [ "$(_gh_call_count)" -le 15 ]
+}
