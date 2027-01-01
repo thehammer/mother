@@ -59,6 +59,9 @@ mother list
 mother list --state running
 mother list --format json   # for programmatic reads
 
+# Read-only report: use it for questions about how delivery is going
+mother delivery --from 14d
+
 # Full job + event history
 mother status <id>
 mother peek <id>            # live snapshot of worker's transcript (running or done)

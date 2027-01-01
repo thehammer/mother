@@ -31,6 +31,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone, timedelta
+from urllib.parse import quote
 
 DEFAULT_MAIN_ACTOR = "cody-main"
 SCHEMA_VERSION = 2
@@ -796,20 +797,25 @@ def _parse_iso(ts):
         return None
 
 
-def _iter_job_files(root):
+def _iter_job_files(root, on_error=None):
     """Yield (job_dict, path, archived: bool) for every job under jobs/ and
-    archive/*/*.json (archive job records only — not .events.jsonl/.plan.md)."""
+    archive/*/*.json (archive job records only — not .events.jsonl/.plan.md).
+    Unreadable records are skipped, and reported to on_error(path) when given."""
+    def load(path, archived):
+        try:
+            with open(path) as fh:
+                record = json.load(fh)
+        except Exception:
+            if on_error:
+                on_error(path)
+            return
+        yield record, path, archived
+
     jobs_dir = os.path.join(root, "jobs")
     if os.path.isdir(jobs_dir):
         for name in sorted(os.listdir(jobs_dir)):
-            if not name.endswith(".json"):
-                continue
-            path = os.path.join(jobs_dir, name)
-            try:
-                with open(path) as fh:
-                    yield json.load(fh), path, False
-            except Exception:
-                continue
+            if name.endswith(".json"):
+                yield from load(os.path.join(jobs_dir, name), False)
     archive_dir = os.path.join(root, "archive")
     if os.path.isdir(archive_dir):
         for month in sorted(os.listdir(archive_dir)):
@@ -817,16 +823,8 @@ def _iter_job_files(root):
             if not os.path.isdir(month_dir):
                 continue
             for name in sorted(os.listdir(month_dir)):
-                if not name.endswith(".json"):
-                    continue
-                if name.endswith(".events.jsonl") or name.endswith(".plan.md"):
-                    continue
-                path = os.path.join(month_dir, name)
-                try:
-                    with open(path) as fh:
-                        yield json.load(fh), path, True
-                except Exception:
-                    continue
+                if name.endswith(".json"):
+                    yield from load(os.path.join(month_dir, name), True)
 
 
 def _events_path_for(root, job, archived):
@@ -3033,6 +3031,616 @@ def cmd_calibrate(args):
 # main
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# delivery: a read-only report on how jobs turn into merged PRs.
+# Writes nothing: no cache, no rates publish, no state. Every figure carries how
+# many items it covers, and anything not known is None, never 0.
+# ---------------------------------------------------------------------------
+
+DELIVERY_SPLIT = ("waiting_before", "worker", "rework", "gates", "reviews", "other", "waiting_after")
+_DELIVERY_STAGE_PART = {"build": "worker", "rework": "rework", "gates": "gates",
+                        "review": "reviews", "present": "other"}
+_DELIVERY_REWORK_EVENTS = ("adherence_rework_kicked", "gate_fix_started", "review_rework_started")
+_DELIVERY_GH_FAIL_LIMIT = 5
+_DELIVERY_MAX_RUN_PAGES = 10
+# Bookkeeping Mother appends to a job's events long after its work ended (teardown
+# waits for the merge). They do not extend the job's duration.
+_DELIVERY_HOUSEKEEPING = ("teardown_", "attention_", "awaiting_notified", "dependency_",
+                          "job_replaced", "auto_stash_")
+_DELIVERY_OPEN_LIMIT = 1000
+
+
+class _DeliveryGh(object):
+    """GitHub reads for the report. Every method returns None for "unknown".
+    After _DELIVERY_GH_FAIL_LIMIT failed calls in a row no more calls are made."""
+
+    def __init__(self, enabled):
+        self.enabled = enabled
+        self.failures = 0
+
+    def call(self, args):
+        if not self.enabled or self.failures >= _DELIVERY_GH_FAIL_LIMIT:
+            return None
+        data = _gh_json(args)
+        self.failures = self.failures + 1 if data is None else 0
+        return data
+
+    def pr(self, url):
+        data = self.call(["pr", "view", url, "--json",
+                          "state,createdAt,mergedAt,closedAt,headRefName,files,changedFiles"])
+        return data if isinstance(data, dict) and data.get("state") else None
+
+    def open_prs(self, slug):
+        data = self.call(["pr", "list", "-R", slug, "--state", "open", "--limit",
+                          str(_DELIVERY_OPEN_LIMIT), "--json", "url,isDraft,headRefName,headRefOid"])
+        return data if isinstance(data, list) else None
+
+    def checks(self, slug, sha):
+        if not sha:
+            return "unknown"
+        data = self.call(["api", f"repos/{slug}/commits/{sha}/check-runs?per_page=100"])
+        if not isinstance(data, dict):
+            return "unknown"
+        runs = data.get("check_runs") or []
+        conclusion = _classify_check_runs(runs)[0]
+        # A partial page can prove red, but nothing else.
+        if conclusion != "red" and (data.get("total_count") or 0) > len(runs):
+            return "unknown"
+        return conclusion
+
+    def pr_runs(self, slug, branch):
+        """Every pull_request Actions run on <branch>, or None if not all can be read."""
+        runs = []
+        for page in range(1, _DELIVERY_MAX_RUN_PAGES + 1):
+            data = self.call(["api", f"repos/{slug}/actions/runs?event=pull_request"
+                                     f"&branch={quote(branch, safe='')}&per_page=100&page={page}"])
+            if not isinstance(data, dict):
+                return None
+            batch = data.get("workflow_runs") or []
+            runs.extend(batch)
+            if len(runs) >= (data.get("total_count") or 0):
+                return runs
+            if not batch:
+                return None
+        return None
+
+    def first_attempt(self, slug, run):
+        if (run.get("run_attempt") or 1) <= 1:
+            return run
+        data = self.call(["api", f"repos/{slug}/actions/runs/{run.get('id')}/attempts/1"])
+        return data if isinstance(data, dict) else None
+
+
+def _delivery_first_pass(gh, slug, pr):
+    """passed | failed | cancelled | unknown for the first head commit, at attempt 1."""
+    if not slug or not pr:
+        return "unknown"
+    opened = _parse_iso(pr.get("createdAt"))
+    branch = pr.get("headRefName")
+    if not opened or not branch:
+        return "unknown"
+    state = pr.get("state")
+    closed = None
+    if state != "OPEN":
+        closed = _parse_iso(pr.get("mergedAt") if state == "MERGED" else pr.get("closedAt"))
+        if not closed:
+            return "unknown"
+    runs = gh.pr_runs(slug, branch)
+    if runs is None:
+        return "unknown"
+    window = []
+    for run in runs:
+        at = _parse_iso(run.get("created_at"))
+        if at and at >= opened and (closed is None or at <= closed):
+            window.append((at, run))
+    if not window:
+        return "unknown"
+    sha = min(window, key=lambda p: p[0])[1].get("head_sha")
+    conclusions = []
+    for _, run in window:
+        if run.get("head_sha") == sha:
+            first = gh.first_attempt(slug, run)
+            conclusions.append(first.get("conclusion") if first else "unread")
+    # A failure that was read stands, whatever could not be read.
+    if any(c in ("failure", "timed_out", "startup_failure") for c in conclusions):
+        return "failed"
+    if "unread" in conclusions:
+        return "unknown"
+    if "cancelled" in conclusions:
+        return "cancelled"
+    if all(c in ("success", "skipped", "neutral") for c in conclusions) and "success" in conclusions:
+        return "passed"
+    return "unknown"
+
+
+def _delivery_swift(pr):
+    """"swift" | "no_swift" | "split_unknown" from a PR's (possibly cut off) file list."""
+    files = pr.get("files")
+    if not isinstance(files, list):
+        return "split_unknown"
+    if any(str(f.get("path", "")).endswith(".swift") for f in files):
+        return "swift"
+    changed = pr.get("changedFiles")
+    if not isinstance(changed, int) or changed > len(files):
+        return "split_unknown"
+    return "no_swift"
+
+
+def _delivery_events(path):
+    """(events, complete): complete is False for a missing file or any unreadable line."""
+    events, complete = [], True
+    try:
+        with open(path) as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    ev = json.loads(line)
+                    if not isinstance(ev.get("ts"), str) or not _parse_iso(ev["ts"]) \
+                            or not isinstance(ev.get("detail") or {}, dict):
+                        raise ValueError("bad event")
+                    events.append(ev)
+                except Exception:
+                    complete = False
+    except Exception:
+        return [], False
+    return events, complete
+
+
+def _delivery_duration(job, events, complete):
+    """(seconds or None, split dict or None). The seven parts add up to the duration."""
+    created = _parse_iso(job.get("created_at"))
+    finished = _parse_iso(job.get("finished_at"))
+    if not created or not finished:
+        return None, None
+    start = created.timestamp()
+    end = max([finished.timestamp()] + [_event_epoch(e) for e in events
+                                        if not str(e.get("kind")).startswith(_DELIVERY_HOUSEKEEPING)])
+    duration = max(0, int(end - start))
+    spawns = [_event_epoch(e) for e in events if e.get("kind") == "worker_spawned"]
+    if not complete or not spawns:
+        return duration, None
+    first = min(max(min(spawns), start), end)
+    seconds = dict.fromkeys(DELIVERY_SPLIT, 0.0)
+    seconds["waiting_before"] = first - start
+    for stage, s, e in segment_events(events, end).intervals:
+        seconds[_DELIVERY_STAGE_PART[stage]] += max(0.0, min(e, end) - max(s, first))
+    # Floor each part and give waiting_after what is left, so the sum is exact.
+    split = {k: int(v) for k, v in seconds.items()}
+    split["waiting_after"] = 0
+    split["waiting_after"] = duration - sum(split.values())
+    return duration, split
+
+
+def _delivery_cost(job, rows):
+    """(amount or None, complete: True | False | None for unknown)."""
+    amount = job.get("actual_cost_usd")
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+        return None, None
+    flag = job.get("actual_cost_complete")
+    if isinstance(flag, bool):
+        return amount, flag
+    flags = [r.get("cost_complete") for r in rows]
+    if False in flags:
+        return amount, False
+    return amount, True if flags and all(f is True for f in flags) else None
+
+
+def _delivery_money(costs):
+    """Total over (amount, complete) pairs: {usd, minimum, known, total}."""
+    known = [(a, c) for a, c in costs if a is not None]
+    return {"usd": sum(a for a, _ in known) if known else None,
+            "minimum": len(known) < len(costs) or any(c is not True for _, c in known),
+            "known": len(known), "total": len(costs)}
+
+
+def _delivery_whole(value):
+    return None if value is None else int(value)
+
+
+def _delivery_seconds(values, total):
+    return {"median_s": _delivery_whole(_median(values)), "known": len(values), "total": total}
+
+
+def _delivery_branch(job):
+    return job.get("actual_branch") or job.get("branch") or ""
+
+
+def _delivery_matches(job, filters):
+    origin = job.get("origin") or {}
+    return ((not filters.get("branch_prefix") or _delivery_branch(job).startswith(filters["branch_prefix"]))
+            and (not filters.get("label") or origin.get("label") == filters["label"])
+            and (not filters.get("project") or origin.get("project") == filters["project"])
+            and (not filters.get("repo") or job.get("repo") == filters["repo"]))
+
+
+def _delivery_created(job):
+    at = _parse_iso(job.get("created_at"))
+    return (at.timestamp() if at else float("inf"), str(job.get("id")))
+
+
+def _delivery_slug(url):
+    m = _PR_URL_RE.search(url)
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+
+class _DeliveryPrs(object):
+    """Which jobs belong to which PR, over ALL jobs whatever the range or filters."""
+
+    def __init__(self, jobs):
+        self.by_url, self.unlinked = {}, {}
+        for job in jobs:
+            if job.get("pr_url"):
+                self.by_url.setdefault(job["pr_url"], []).append(job)
+            else:
+                self.unlinked.setdefault((job.get("repo"), _delivery_branch(job)), []).append(job)
+        for group in self.by_url.values():
+            group.sort(key=_delivery_created)
+        # (repo, branch) -> PRs, oldest first. A job without a pr_url belongs to one
+        # PR only: on a reused branch, the newest PR already started when it was created.
+        self.claims = {}
+        for url, group in sorted(self.by_url.items(), key=lambda kv: _delivery_created(kv[1][0])):
+            for repo in {j.get("repo") for j in group}:
+                self.claims.setdefault((repo, _delivery_branch(group[0])), []).append(url)
+
+    def jobs(self, url, head=None):
+        """Every job of the PR at <url> in creation order; head = its head branch, if known."""
+        own = self.by_url.get(url, [])
+        if not own:
+            return []
+        local = _delivery_branch(own[0])
+        out = list(own)
+        for repo in {j.get("repo") for j in own}:
+            rivals = self.claims.get((repo, local), [])
+            for job in self.unlinked.get((repo, head or local), []):
+                started = [u for u in rivals
+                           if _delivery_created(self.by_url[u][0]) <= _delivery_created(job)]
+                if not rivals or url == (started[-1] if started else rivals[0]):
+                    out.append(job)
+        return sorted(out, key=_delivery_created)
+
+
+def _delivery_waiting(gh, prs, urls, now):
+    """Open, non-draft PRs whose jobs have all ended and whose latest job succeeded."""
+    def finished_work(url, head=None):
+        jobs = prs.jobs(url, head)
+        if jobs and all(j.get("state") in PROGRESS_TERMINAL for j in jobs) \
+                and jobs[-1].get("state") == "succeeded":
+            return jobs[-1]
+        return None
+
+    repos = {}
+    for url in urls:
+        slug = _delivery_slug(url)
+        if slug and finished_work(url):
+            repos.setdefault(slug, []).append(url)
+    found, repos_known = [], 0
+    for slug in sorted(repos):
+        listing = gh.open_prs(slug)
+        if listing is None:
+            continue
+        repos_known += len(listing) < _DELIVERY_OPEN_LIMIT
+        open_by_url = {p.get("url"): p for p in listing}
+        for url in sorted(repos[slug]):
+            pr = open_by_url.get(url)
+            if not pr or pr.get("isDraft"):
+                continue
+            last = finished_work(url, pr.get("headRefName"))
+            if not last:
+                continue
+            done = _parse_iso(last.get("finished_at"))
+            found.append({"url": url,
+                          "wait_s": max(0, int((now - done).total_seconds())) if done else None,
+                          "checks": gh.checks(slug, pr.get("headRefOid"))})
+    waits = [p["wait_s"] for p in found if p["wait_s"] is not None]
+    return {"count": None if repos and not repos_known and not found else len(found),
+            "repos_known": repos_known, "repos_total": len(repos),
+            "median_wait_s": _delivery_whole(_median(waits)),
+            "max_wait_s": max(waits) if waits else None,
+            "known": len(waits), "total": len(found),
+            "checks": {k: sum(p["checks"] == k for p in found)
+                       for k in ("green", "red", "pending", "unknown")},
+            "prs": found}
+
+
+def _delivery_jobs_section(report, events_paths, cost_of):
+    """Per-job figures: duration, its split, cost and rework inside the job."""
+    details, durations, splits, costs = [], [], [], []
+    inside_known = inside_count = 0
+    for job in report:
+        events, complete = _delivery_events(events_paths[job["id"]])
+        duration, split = _delivery_duration(job, events, complete)
+        reworked = any(e.get("kind") in _DELIVERY_REWORK_EVENTS for e in events)
+        if reworked or complete:
+            inside_known += 1
+            inside_count += reworked
+        amount, is_complete = cost_of(job)
+        costs.append((amount, is_complete))
+        if duration is not None:
+            durations.append(duration)
+        if split:
+            splits.append((duration, split))
+        details.append({"id": job["id"], "duration_s": duration, "split": split,
+                        "cost_usd": amount, "cost_complete": is_complete})
+    seconds = {k: sum(s[k] for _, s in splits) if splits else None for k in DELIVERY_SPLIT}
+    whole = sum(d for d, _ in splits)
+    return {
+        "details": details,
+        "costs": costs,
+        "inside_jobs": {"count": inside_count if inside_known else None,
+                        "known": inside_known, "total": len(report)},
+        "duration": {"median_s": _delivery_whole(_median(durations)),
+                     "total_s": sum(durations) if durations else None,
+                     "known": len(durations), "total": len(report),
+                     "split": {"known": len(splits), "total": len(report), "seconds": seconds,
+                               "shares": {k: seconds[k] / whole if whole else None
+                                          for k in DELIVERY_SPLIT}}},
+    }
+
+
+def build_delivery(root, from_dt, to_dt, filters=None, use_github=True, now=None):
+    """Plain data for `mother delivery`; reads only. to_dt is exclusive."""
+    filters = filters or {}
+    now = now or datetime.now(timezone.utc)
+    unreadable = []
+    jobs, events_paths = {}, {}
+    for job, path, archived in _iter_job_files(root, on_error=unreadable.append):
+        if not isinstance(job, dict) or not job.get("id"):
+            unreadable.append(path)
+        elif job["id"] not in jobs:  # live records come first and win
+            jobs[job["id"]] = job
+            # An archived job's events sit beside its record.
+            events_paths[job["id"]] = (path[:-len(".json")] + ".events.jsonl" if archived
+                                       else _events_path_for(root, job, False))
+
+    rows_by_job = {}
+    for row in _load_runs_rows(root):
+        if isinstance(row, dict):
+            rows_by_job.setdefault(row.get("job_id"), []).append(row)
+
+    def cost_of(job):
+        return _delivery_cost(job, rows_by_job.get(job["id"], []))
+
+    matching = [j for j in jobs.values() if _delivery_matches(j, filters)]
+    report = []
+    for job in matching:
+        finished = _parse_iso(job.get("finished_at"))
+        if finished and from_dt <= finished < to_dt:
+            report.append(job)
+    report.sort(key=_delivery_created)
+    per_job = _delivery_jobs_section(report, events_paths, cost_of)
+
+    prs = _DeliveryPrs(jobs.values())
+    urls = sorted({j["pr_url"] for j in report if j.get("pr_url")})
+    gh = _DeliveryGh(use_github)
+    verdicts = dict.fromkeys(("passed", "failed", "cancelled", "unknown"), 0)
+    merged_count = unknown_state = prs_followed = most_follow = 0
+    follow_costs, merge_waits, pr_costs = [], [], []
+    open_all = []
+    open_split = {"swift": [], "no_swift": [], "split_unknown": []}
+    split_totals = dict.fromkeys(open_split, 0)
+    for n, url in enumerate(urls, 1):
+        if use_github:
+            print(f"delivery: PR {n}/{len(urls)}", file=sys.stderr)
+        pr = gh.pr(url)
+        verdicts[_delivery_first_pass(gh, _delivery_slug(url), pr)] += 1
+        pr_jobs = prs.jobs(url, (pr or {}).get("headRefName"))
+        follow = pr_jobs[1:]
+        prs_followed += bool(follow)
+        most_follow = max(most_follow, len(follow))
+        follow_costs.extend(cost_of(j) for j in follow)
+        if pr is None:
+            unknown_state += 1
+            continue
+        if pr.get("state") != "MERGED":
+            continue
+        merged_count += 1
+        total = _delivery_money([cost_of(j) for j in pr_jobs])
+        if total["known"] == total["total"]:
+            pr_costs.append((total["usd"], total["minimum"]))
+        group = _delivery_swift(pr)
+        split_totals[group] += 1
+        opened, merged = _parse_iso(pr.get("createdAt")), _parse_iso(pr.get("mergedAt"))
+        if not merged:
+            continue
+        if opened:
+            seconds = (merged - opened).total_seconds()
+            open_all.append(seconds)
+            open_split[group].append(seconds)
+        ends = [e for e in (_parse_iso(j.get("finished_at")) for j in pr_jobs) if e and e <= merged]
+        if ends:
+            merge_waits.append((merged - max(ends)).total_seconds())
+
+    mergeable = merged_count + unknown_state
+    merged_prs = None if urls and unknown_state == len(urls) else merged_count
+    spend = _delivery_money(per_job["costs"])
+    all_in = None
+    if spend["usd"] is not None and merged_count and not unknown_state:
+        all_in = spend["usd"] / merged_count
+    decided = verdicts["passed"] + verdicts["failed"]
+    states = [j.get("state") for j in report]
+    outcomes = {s: states.count(s) for s in ("succeeded", "failed", "cancelled")}
+    open_to_merge = {k: _delivery_seconds(open_split[k], split_totals[k]) for k in open_split}
+    open_to_merge["all"] = _delivery_seconds(open_all, mergeable)
+
+    return {
+        "from": from_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "to": to_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "filters": {k: v for k, v in filters.items() if v},
+        "github": use_github,
+        "unreadable_records": len(unreadable),
+        "jobs": dict(outcomes, total=len(report), other=len(report) - sum(outcomes.values())),
+        "prs": {"total": len(urls), "merged": merged_prs, "state_unknown": unknown_state},
+        "first_pass": dict(verdicts, rate=verdicts["passed"] / decided if decided else None,
+                           known=len(urls) - verdicts["unknown"], total=len(urls)),
+        "rework": {"prs_with_follow_up": prs_followed, "prs_total": len(urls),
+                   "follow_up_jobs": len(follow_costs), "max_on_one_pr": most_follow,
+                   "follow_up_cost": _delivery_money(follow_costs),
+                   "inside_jobs": per_job["inside_jobs"]},
+        "open_to_merge": open_to_merge,
+        "duration": per_job["duration"],
+        "waiting_now": _delivery_waiting(
+            gh, prs, sorted({j["pr_url"] for j in matching if j.get("pr_url")}), now),
+        "merge_wait": _delivery_seconds(merge_waits, mergeable),
+        "cost": {"per_job": {"median_usd": _median([a for a, _ in per_job["costs"] if a is not None]),
+                             # A median over the known jobs is a lower bound only when
+                             # one of those amounts is; a missing job does not make it one.
+                             "median_minimum": any(a is not None and c is not True
+                                                   for a, c in per_job["costs"]),
+                             "total_usd": spend["usd"], "minimum": spend["minimum"],
+                             "known": spend["known"], "total": spend["total"]},
+                 "per_merged_pr": {"median_usd": _median([c for c, _ in pr_costs]),
+                                   "minimum": any(m for _, m in pr_costs),
+                                   "known": len(pr_costs), "total": mergeable},
+                 "all_in": {"usd_per_merged_pr": all_in, "minimum": spend["minimum"],
+                            "merged_prs": merged_prs, "known": spend["known"],
+                            "total": spend["total"]}},
+        "jobs_detail": per_job["details"],
+    }
+
+
+def _fmt_span(seconds):
+    if seconds is None:
+        return "unknown"
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    return f"{s // 3600}h {s % 3600 // 60:02d}m"
+
+
+def _fmt_cost(amount, minimum):
+    if amount is None:
+        return "unknown"
+    return ("at least " if minimum else "") + _fmt_money(amount)
+
+
+def _fmt_covers(figure):
+    return f"({figure['known']} of {figure['total']} known)"
+
+
+def render_delivery_table(d):
+    def stamp(ts):
+        return ts[:10] + " " + ts[11:16] + " UTC"
+
+    def timed(figure):
+        return f"{_fmt_span(figure['median_s'])} {_fmt_covers(figure)}"
+
+    def section(title, lines, definition):
+        out.append("")
+        out.append(f"{title:<23}{lines[0]}")
+        out.extend(" " * 23 + line for line in lines[1:])
+        out.extend("  " + line for line in definition)
+
+    head = f"Delivery report  {stamp(d['from'])} to {stamp(d['to'])}"
+    head += "".join(f"   {k.replace('_', '-')}={v}" for k, v in d["filters"].items())
+    out = [head]
+    if d["unreadable_records"]:
+        out.append(f"{d['unreadable_records']} job records could not be read")
+    if not d["github"]:
+        out.append("GitHub not asked (--no-github)")
+
+    jobs, prs, wait = d["jobs"], d["prs"], d["waiting_now"]
+    if not jobs["total"]:
+        out.append("no jobs matched")
+    else:
+        outcomes = ", ".join(f"{jobs[k]} {k}" for k in ("succeeded", "failed", "cancelled", "other")
+                             if jobs[k])
+        merged = "merged unknown" if prs["merged"] is None else f"{prs['merged']} merged"
+        if prs["state_unknown"] and prs["merged"] is not None:
+            merged += f", {prs['state_unknown']} unknown"
+        out.append(f"{jobs['total']} jobs ({outcomes}), {prs['total']} PRs ({merged})")
+
+        fp = d["first_pass"]
+        decided = fp["passed"] + fp["failed"]
+        line = f"{fp['passed']} of {decided} passed ({fp['rate']:.0%})" if decided else "unknown"
+        section("First-pass PR checks",
+                [f"{line}; {fp['cancelled']} cancelled, {fp['unknown']} unknown {_fmt_covers(fp)}"],
+                ["Attempt 1 of the Actions pull_request runs on the PR's first head commit.",
+                 "A check that skipped its work still counts as passed (in nostromo, Swift checks on a",
+                 "PR without the run-macos label compile nothing)."])
+
+        rw = d["rework"]
+        line = (f"{rw['prs_with_follow_up']} of {rw['prs_total']} PRs needed a follow-up; "
+                f"{rw['follow_up_jobs']} follow-up jobs")
+        if rw["follow_up_jobs"]:
+            cost = rw["follow_up_cost"]
+            line += (f", {_fmt_cost(cost['usd'], cost['minimum'])} {_fmt_covers(cost)}, "
+                     f"most on one PR {rw['max_on_one_pr']}")
+        inside = rw["inside_jobs"]
+        count = "unknown" if inside["count"] is None else inside["count"]
+        section("Rework", [line, f"rework inside a job: {count} {_fmt_covers(inside)}"],
+                ["Every job on a PR after its first, by creation time, in range or not.",
+                 "A follow-up that opened its own PR cannot be recognised, so it is not counted."])
+
+        om = d["open_to_merge"]
+        section("Open to merge",
+                [f"median {timed(om['all'])}",
+                 f"no Swift {timed(om['no_swift'])}; Swift {timed(om['swift'])}; "
+                 f"split unknown for {om['split_unknown']['total']}"
+                 + (f"; PR state unknown for {prs['state_unknown']}" if prs["state_unknown"] else "")],
+                ["PR creation to merge, merged PRs only. Swift = a changed path ends in .swift;",
+                 "unknown when the 100-file list is cut off and holds none."])
+
+        du = d["duration"]
+        split = du["split"]
+        lines = [f"median {_fmt_span(du['median_s'])}, total {_fmt_span(du['total_s'])} {_fmt_covers(du)}"]
+        if split["known"]:
+            parts = [f"{k.replace('_', ' ')} {_fmt_span(split['seconds'][k])} ({split['shares'][k] or 0:.0%})"
+                     for k in DELIVERY_SPLIT]
+            lines += [f"split {_fmt_covers(split)}:", ", ".join(parts[:4]), ", ".join(parts[4:])]
+        else:
+            lines.append(f"split unknown {_fmt_covers(split)}")
+        section("Job duration", lines,
+                ["Job creation to the later of finish and last event. Waiting before = up to the first",
+                 "worker start; waiting after = whatever no worker, gate or review accounts for."])
+
+    known = f"({wait['repos_known']} of {wait['repos_total']} repos known)"
+    lines = [f"now: unknown {known}" if wait["count"] is None else f"now: {wait['count']} waiting {known}"]
+    if wait["total"]:
+        checks = ", ".join(f"{v} {k}" for k, v in wait["checks"].items())
+        lines.append(f"median {_fmt_span(wait['median_wait_s'])}, longest {_fmt_span(wait['max_wait_s'])} "
+                     f"{_fmt_covers(wait)}; checks: {checks}")
+    if jobs["total"]:
+        lines.append(f"merged PRs: median {timed(d['merge_wait'])} from last job to merge")
+    section("Waiting to merge", lines,
+            ["Now: open, non-draft PRs whose jobs have all ended, the latest successfully; ignores",
+             "the date range, not the filters."])
+
+    if jobs["total"]:
+        job, per, everything = (d["cost"][k] for k in ("per_job", "per_merged_pr", "all_in"))
+        section("Cost",
+                [f"per job: median {_fmt_cost(job['median_usd'], job['median_minimum'])}, "
+                 f"total {_fmt_cost(job['total_usd'], job['minimum'])} {_fmt_covers(job)}",
+                 f"per merged PR: median {_fmt_cost(per['median_usd'], per['minimum'])} {_fmt_covers(per)}",
+                 f"all-in per merged PR: {_fmt_cost(everything['usd_per_merged_pr'], everything['minimum'])} "
+                 f"(spend of {everything['known']} of {everything['total']} jobs known)"],
+                ["A missing cost is unknown, not 0; \"at least\" marks incomplete or missing amounts.",
+                 "Per merged PR = all of its jobs. All-in = all spend in the report, including failed",
+                 "jobs, divided by merged PRs."])
+    return "\n".join(out)
+
+
+def cmd_delivery(args):
+    now = datetime.now(timezone.utc)
+    try:
+        from_dt = _parse_since(args.from_)
+        to_dt = _parse_since(args.to) if args.to else now
+        if args.to and not _WINDOW_RE.match(args.to.strip()):
+            to_dt += timedelta(days=1)  # a --to date includes that whole UTC day
+    except (ValueError, OverflowError):
+        print("delivery: --from/--to take Nd, Nw, Nh or YYYY-MM-DD", file=sys.stderr)
+        return 2
+    if to_dt <= from_dt:
+        print("delivery: --to is before --from", file=sys.stderr)
+        return 2
+    filters = {k: getattr(args, k) for k in ("branch_prefix", "label", "project", "repo")}
+    data = build_delivery(args.root, from_dt, to_dt, filters, not args.no_github, now)
+    print(json.dumps(data) if args.format == "json" else render_delivery_table(data))
+    return 0
+
+
 def build_arg_parser():
     p = argparse.ArgumentParser(prog="mother-usage")
     sub = p.add_subparsers(dest="cmd")
@@ -3059,6 +3667,22 @@ def build_arg_parser():
     rt.add_argument("--since", required=True)
     rt.add_argument("--format", default="table", choices=["table", "json"])
     rt.add_argument("--backfill", action="store_true")
+
+    dl = sub.add_parser(
+        "delivery", prog="mother delivery", allow_abbrev=False,
+        description="Read-only report on how jobs turn into merged PRs, for jobs finished in a range. "
+                    "Dates are UTC days; a --to date includes that whole day.",
+        epilog="Makes about three gh calls per PR and caches nothing, so a large range takes a while. "
+               "Anything that cannot be read is reported as unknown.")
+    dl.add_argument("--root", required=True, help=argparse.SUPPRESS)
+    dl.add_argument("--from", dest="from_", required=True, metavar="WHEN", help="Nd, Nw, Nh or YYYY-MM-DD")
+    dl.add_argument("--to", metavar="WHEN", help="default: now")
+    dl.add_argument("--branch-prefix")
+    dl.add_argument("--label")
+    dl.add_argument("--project")
+    dl.add_argument("--repo")
+    dl.add_argument("--no-github", action="store_true", help="make no gh call")
+    dl.add_argument("--format", default="table", choices=["table", "json"])
 
     cal = sub.add_parser("calibrate")
     cal.add_argument("--root", required=True)
@@ -3091,6 +3715,8 @@ def main(argv=None):
         return cmd_publish_rates(args)
     elif args.cmd == "retro":
         return cmd_retro(args)
+    elif args.cmd == "delivery":
+        return cmd_delivery(args)
     elif args.cmd == "calibrate":
         return cmd_calibrate(args)
     elif args.cmd == "progress-tick":
