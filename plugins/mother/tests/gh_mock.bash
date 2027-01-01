@@ -35,6 +35,14 @@
 #   gh pr checks <url> --json name,state,bucket
 #       Prints the JSON array registered with gh_mock_set_pr_checks, else [].
 #
+#   gh pr list -R <o>/<r> --state open ... --json url,isDraft,headRefName,headRefOid   (no --head)
+#       Prints the JSON array registered with gh_mock_set_open_pr for <o>/<r>, else [].
+#   gh api repos/<o>/<r>/actions/runs?event=pull_request&branch=<enc>&per_page=N&page=N
+#       {"total_count", "workflow_runs"}: the runs added with gh_mock_add_run for that
+#       repo + branch, newest first (as GitHub does), paged. No fixture = empty.
+#   gh api repos/<o>/<r>/actions/runs/<id>/attempts/1
+#       The run object registered with gh_mock_set_run_attempt1; exits 1 when none.
+#
 # PR fixtures are STATEFUL: `pr ready` / `pr edit` mutate the fixture file, so a
 # later `pr view --json isDraft,body` reflects what Mother did. New fixtures
 # default to isDraft=false, body="", baseRefName="main" (plus mergeCommit/mergedAt
@@ -46,6 +54,8 @@
 #
 # Failure knob: GH_MOCK_FAIL_VIEW=1 makes EVERY `gh pr view` exit 1 (a transient gh/network
 # outage), whether or not a fixture is registered. Unset it to "restore" gh.
+#
+# Failure knob: GH_MOCK_FAIL_ALL=1 makes EVERY gh invocation exit 1 (after it is recorded).
 #
 # Every invocation's argv is appended (space-joined) to $MOTHER_ROOT/mock-gh-calls.
 #
@@ -60,16 +70,24 @@
 #   gh_mock_pr_body <url>         prints the fixture's current body
 #   gh_mock_last_body <url>       prints the last body written via `pr edit`
 #   gh_mock_set_branch_pr / gh_mock_set_commit_pulls / gh_mock_calls (as before)
+#   gh_mock_set_pr_times <url> <createdAt> <mergedAt|null> <closedAt|null>
+#   gh_mock_set_pr_files <url> [path ...]     sets files and changedFiles (= number of paths)
+#   gh_mock_set_pr_changed_files <url> <n>    overrides changedFiles (truncated file list)
+#   gh_mock_set_open_pr <url> <isDraft> <headRefName> <headRefOid>
+#   gh_mock_add_run <o/r> <branch> <id> <head_sha> <conclusion|pending> <created_at> [run_attempt]
+#   gh_mock_set_run_attempt1 <o/r> <id> <head_sha> <conclusion|pending> <created_at>
 
 gh_mock_install() {
     mkdir -p "$MOTHER_ROOT/gh/pr" "$MOTHER_ROOT/gh/pr-list" "$MOTHER_ROOT/gh/commit-pulls" \
-        "$MOTHER_ROOT/gh/check-runs" "$MOTHER_ROOT/gh/pr-checks"
+        "$MOTHER_ROOT/gh/check-runs" "$MOTHER_ROOT/gh/pr-checks" \
+        "$MOTHER_ROOT/gh/pr-open" "$MOTHER_ROOT/gh/actions" "$MOTHER_ROOT/gh/attempts"
     : > "$MOTHER_ROOT/mock-gh-calls"
     cat > "$_MOCK_BIN/gh" <<'GHEOF'
 #!/usr/bin/env bash
 root="${MOTHER_ROOT:?}/gh"
 printf '%s\n' "$*" >> "${MOTHER_ROOT}/mock-gh-calls"
 _key() { printf '%s' "$1" | tr -c 'a-zA-Z0-9' '_'; }
+[ "${GH_MOCK_FAIL_ALL:-0}" = "1" ] && exit 1
 case "${1:-} ${2:-}" in
     "pr view")
         url="${3:-}"; expr=""; fields=""
@@ -125,20 +143,46 @@ case "${1:-} ${2:-}" in
         jq --rawfile b "$bodyfile" '.body = $b' "$f" > "$tmp" && mv "$tmp" "$f"
         ;;
     "pr list")
-        head=""
+        head=""; repo=""
         shift 2
         while [ $# -gt 0 ]; do
             case "$1" in
                 --head) head="$2"; shift 2 ;;
+                -R|--repo) repo="${2:-}"; shift 2 ;;
+                --repo=*) repo="${1#*=}"; shift ;;
                 *) shift ;;
             esac
         done
-        f="$root/pr-list/$(_key "$head").json"
+        if [ -z "$head" ] && [ -n "$repo" ]; then
+            f="$root/pr-open/$(_key "$repo").json"
+        else
+            f="$root/pr-list/$(_key "$head").json"
+        fi
         if [ -f "$f" ]; then cat "$f"; else echo "[]"; fi
         ;;
     "api "*)
         case "${2:-}" in
             repos/*/*/compare/*) echo '{"status":"diverged"}'; exit 0 ;;
+            repos/*/*/actions/runs\?*)
+                slug="${2#repos/}"; slug="${slug%%/actions/*}"; q="${2#*\?}"
+                _param() { printf '%s' "$q" | tr '&' '\n' | sed -n "s/^$1=//p" | head -n 1; }
+                br=$(_param branch); br=$(printf '%b' "${br//\%/\\x}")
+                page=$(_param page); per=$(_param per_page)
+                f="$root/actions/$(_key "$slug")/$(_key "$br").json"
+                [ -f "$f" ] || { echo '{"total_count":0,"workflow_runs":[]}'; exit 0; }
+                jq -c --argjson p "${page:-1}" --argjson n "${per:-30}" \
+                    '{total_count: length,
+                      workflow_runs: (sort_by(.created_at) | reverse | .[(($p - 1) * $n):($p * $n)])}' "$f"
+                exit 0
+                ;;
+            repos/*/*/actions/runs/*/attempts/*)
+                slug="${2#repos/}"; slug="${slug%%/actions/*}"
+                id="${2#*/actions/runs/}"; id="${id%%/*}"
+                f="$root/attempts/$(_key "$slug")-$id.json"
+                [ -f "$f" ] || exit 1
+                cat "$f"
+                exit 0
+                ;;
             repos/*/*/*) ;;
             repos/*/*) echo '{"default_branch":"main"}'; exit 0 ;;
         esac
@@ -285,4 +329,66 @@ gh_mock_set_pr_cross() {
 # gh_mock_remove_pr <url> — drops the fixture, so `gh pr view <url>` exits 1 again.
 gh_mock_remove_pr() {
     rm -f "$MOTHER_ROOT/gh/pr/$(_gh_mock_key "$1").json"
+}
+
+# gh_mock_set_pr_times <url> <createdAt> <mergedAt|null> <closedAt|null>
+gh_mock_set_pr_times() {
+    local f tmp; f=$(_gh_mock_pr_file "$1") || return 1
+    tmp="$f.tmp.$$"
+    jq --arg c "$2" --arg m "$3" --arg x "$4" \
+        'def n($v): if $v == "null" then null else $v end;
+         .createdAt = $c | .mergedAt = n($m) | .closedAt = n($x)' "$f" > "$tmp" && mv "$tmp" "$f"
+}
+
+# gh_mock_set_pr_files <url> [path ...]
+gh_mock_set_pr_files() {
+    local f tmp files='[]' p; f=$(_gh_mock_pr_file "$1") || return 1
+    shift
+    for p in "$@"; do files=$(printf '%s' "$files" | jq -c --arg p "$p" '. + [{path: $p}]'); done
+    tmp="$f.tmp.$$"
+    jq --argjson fl "$files" '.files = $fl | .changedFiles = ($fl | length)' "$f" > "$tmp" && mv "$tmp" "$f"
+}
+
+# gh_mock_set_pr_changed_files <url> <n>
+gh_mock_set_pr_changed_files() {
+    local f tmp; f=$(_gh_mock_pr_file "$1") || return 1
+    tmp="$f.tmp.$$"
+    jq --argjson n "$2" '.changedFiles = $n' "$f" > "$tmp" && mv "$tmp" "$f"
+}
+
+# gh_mock_set_open_pr <url> <isDraft> <headRefName> <headRefOid>
+#   Lists the PR in `gh pr list -R <o>/<r> --state open` (repo taken from the url).
+gh_mock_set_open_pr() {
+    local slug f tmp
+    slug=$(printf '%s' "$1" | sed -n 's|.*github\.com/\([^/]*/[^/]*\)/pull/.*|\1|p')
+    f="$MOTHER_ROOT/gh/pr-open/$(_gh_mock_key "$slug").json"
+    [ -f "$f" ] || echo '[]' > "$f"
+    tmp="$f.tmp.$$"
+    jq -c --arg u "$1" --argjson d "$2" --arg h "$3" --arg o "$4" \
+        '. + [{url: $u, isDraft: $d, headRefName: $h, headRefOid: $o}]' "$f" > "$tmp" && mv "$tmp" "$f"
+}
+
+# _gh_mock_run_json <id> <head_sha> <conclusion|pending> <created_at> <run_attempt>
+_gh_mock_run_json() {
+    jq -nc --argjson id "$1" --arg sha "$2" --arg c "$3" --arg t "$4" --argjson a "$5" \
+        '{id: $id, head_sha: $sha, run_attempt: $a,
+          status: (if $c == "pending" then "in_progress" else "completed" end),
+          conclusion: (if $c == "pending" then null else $c end), created_at: $t}'
+}
+
+# gh_mock_add_run <o/r> <branch> <id> <head_sha> <conclusion|pending> <created_at> [run_attempt]
+gh_mock_add_run() {
+    local d f tmp
+    d="$MOTHER_ROOT/gh/actions/$(_gh_mock_key "$1")"
+    mkdir -p "$d"
+    f="$d/$(_gh_mock_key "$2").json"
+    [ -f "$f" ] || echo '[]' > "$f"
+    tmp="$f.tmp.$$"
+    jq -c --argjson r "$(_gh_mock_run_json "$3" "$4" "$5" "$6" "${7:-1}")" '. + [$r]' "$f" > "$tmp" && mv "$tmp" "$f"
+}
+
+# gh_mock_set_run_attempt1 <o/r> <id> <head_sha> <conclusion|pending> <created_at>
+gh_mock_set_run_attempt1() {
+    _gh_mock_run_json "$2" "$3" "$4" "$5" 1 \
+        > "$MOTHER_ROOT/gh/attempts/$(_gh_mock_key "$1")-$2.json"
 }
