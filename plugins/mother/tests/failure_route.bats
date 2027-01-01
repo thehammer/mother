@@ -281,6 +281,22 @@ _fr_class() {
     _fr_assert_held "fr-merged" "no_pr_no_push" "nothing_to_reconcile"
 }
 
+@test "unmerged_dependency: a dependency PR merged into a branch other than the job's base is unmerged (MERGED_ELSEWHERE)" {
+    local url="https://github.com/thehammer/mother/pull/814"
+    make_job "fr-else-dep" "succeeded" ".pr_url = \"$url\""
+    gh_mock_set_pr "$url" MERGED "feature/fr-else-dep"
+    gh_mock_set_pr_base "$url" "feature/x"
+    _fr_make_job "fr-else" "no_pr_no_push" '.depends_on = ["fr-else-dep"]'
+
+    run mother route-failure "fr-else"
+    [ "$status" -eq 0 ]
+
+    _fr_assert_held "fr-else" "no_pr_no_push" "unmerged_dependency"
+    assert_job_field "fr-else" '.operator_hold.detail.dependencies[0].job_id' "fr-else-dep"
+    assert_job_field "fr-else" '.operator_hold.detail.dependencies[0].pr_url' "$url"
+    assert_job_field "fr-else" '.operator_hold.detail.dependencies[0].pr_state' "MERGED_ELSEWHERE"
+}
+
 @test "no_pr_no_push with nothing to reconcile and no dependencies is held as nothing_to_reconcile" {
     _fr_make_job "fr-nothing" "no_pr_no_push"
 

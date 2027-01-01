@@ -178,9 +178,12 @@ _attention_job_items() {
         jq -c '
             (select(.state == "queued" and (.dep_wait.status // "") == "blocked")
              | {kind: "dependency_blocked", job_id: .id, repo: (.repo // ""), branch: (.branch // ""),
-                reason: (.dep_wait.reason // ""), since: (.dep_wait.checked_at // ""),
+                reason: (.dep_wait.message // .dep_wait.reason // ""), since: (.dep_wait.checked_at // ""),
                 detail: {dep_id: (.dep_wait.dep_id // ""), pr_url: (.dep_wait.pr_url // "")},
-                hint: ("mother force-start " + .id + " --ignore-deps  (release it anyway)  or  mother cancel " + .id)}),
+                hint: ((if (.dep_wait.reason // "") | IN("dep_cancelled", "dep_failed", "dep_missing")
+                        then "mother replace-dep " + (.dep_wait.dep_id // "") + " <new-id>  (use a replacement)  or  "
+                        else "" end)
+                       + "mother force-start " + .id + " --ignore-deps  (release it anyway)  or  mother cancel " + .id)}),
             (select(.needs_attention != null and (.needs_attention | type) == "object")
              | {kind: "job_flagged", job_id: .id, repo: (.repo // ""), branch: (.branch // ""),
                 reason: (.needs_attention.reason // ""), since: (.needs_attention.since // ""),

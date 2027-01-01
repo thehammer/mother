@@ -146,7 +146,7 @@ def join_nn(a): a | map(select(. != null and . != "")) | join(", ");
           res("waiting"; "next"; "queued; the runner promotes it on its next tick"; null)
         else
           res("held"; "dependency_wait";
-              "dependency \($j.dep_wait.dep_id // ($deps[0] | tostring)): \($j.dep_wait.reason // "waiting on dependencies")"; ($j.dep_wait.checked_at // $j.dep_wait.since // null))
+              "dependency \($j.dep_wait.dep_id // ($deps[0] | tostring)): \($j.dep_wait.message // $j.dep_wait.reason // "waiting on dependencies")"; ($j.dep_wait.checked_at // $j.dep_wait.since // null))
         end
     elif (($j.not_before // null) | type) == "number" and $j.not_before > $now then
       res("held"; "backoff"; "rate-limit backoff, starts in \(dur($j.not_before - $now))"; null)

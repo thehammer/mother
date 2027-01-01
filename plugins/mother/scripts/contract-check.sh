@@ -63,7 +63,9 @@ read -r -d '' CONTRACT_TABLE <<'JSON'
     "attention_cleared":    ["reason"],
     "attention_acked":      ["reason", "source"],
     "progress_updated":     ["v", "pct", "label", "stage", "signals", "eta", "paused", "flags", "updated_at"],
-    "progress_half":        ["eta_lo_s", "eta_hi_s", "elapsed_active_s"]
+    "progress_half":        ["eta_lo_s", "eta_hi_s", "elapsed_active_s"],
+    "dependency_replaced":  ["from", "to", "by"],
+    "job_replaced":         ["to", "moved"]
   },
   "extended_kinds": {
     "awaiting_input":         ["question", "paused_reason"],

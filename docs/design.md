@@ -55,7 +55,8 @@ through it. Output is JSON by default (`--format=table` for humans).
 
 | Subcommand | Purpose |
 |---|---|
-| `mother add --repo X --branch B --isolation worktree\|main-dir --plan-file P [--max-cost N] [--depends-on ID]` | Create a new job in `queued` state. Returns the job id. |
+| `mother add --repo X --branch B --isolation worktree\|main-dir --plan-file P [--max-cost N] [--depends-on ID] [--replaces OLD]` | Create a new job in `queued` state. Returns the job id. `--replaces` moves OLD's dependents to it. |
+| `mother replace-dep <old> <new> [--dry-run]` | Move the dependents of a replaced job to its replacement (see "Dependencies"). |
 | `mother list [--state ...] [--repo X]` | List jobs. Default shows active (non-terminal). |
 | `mother status <id>` | Full job record + recent events. |
 | `mother logs <id> [--follow]` | Stream the captured stdout/stderr. |
@@ -103,7 +104,7 @@ into `~/Library/LaunchAgents/`).
 
 ```
 loop:
-    promote queued → ready where depends_on satisfied
+    promote queued → ready where depends_on satisfied   # see "Dependencies"
     for each ready job, oldest first:
         if slots_available and can_acquire_lock(job):
             spawn_executor(job)
@@ -267,6 +268,28 @@ All kept out of any project repo — `${MOTHER_ROOT}` is user state, not source.
   "actual_cost_usd": null
 }
 ```
+
+### Dependencies
+
+A `queued` job is promoted only when every entry of `depends_on` is met: the dependency is `succeeded` **and**
+its work has reached the branch the dependent builds on (`no_pr` jobs and local deliverables have nothing to merge).
+
+- The target branch is the dependent's `base_ref` without `origin/`. When the two jobs are in different repos, or
+  `base_ref` names no branch (empty, `HEAD`, a commit sha), it is the dependency repo's default branch.
+- A merged PR meets it when its base is the target, or the target contains the merge commit, or a later merged PR
+  from its base carries it there (followed at most five steps and ten PRs; forks ignored), or the target is the
+  dependency's own branch. While an open PR could still carry it
+  the job waits (`wait:merged_to_other_branch`), otherwise it is `blocked:merged_to_other_branch`.
+- A `gh` failure is always `wait:pr_state_unknown`. Answers are cached under `$RUNNER_DIR/dep-pr-cache/`: met and
+  closed for ever, the rest for `MOTHER_DEP_PR_POLL_INTERVAL`. A cached `merged` record with no base is asked again.
+- `retry`, `escalate` and failure routing put a job with dependencies back to `queued`, so this gate decides.
+
+**Replacement.** `mother replace-dep <old> <new>` (or `mother add --replaces <old>`) rewrites `depends_on` in every
+`queued`, `awaiting`, `failed` and `cancelled` job naming `<old>`; `ready`, `running` and `succeeded` jobs passed their
+gate and are left. `<old>` must be finished or gone, `<new>` must exist and not be `failed`/`cancelled`, and a move that
+would create a cycle is refused. Job keys `replaced_by` (old) and `replaces` (new) record the link; archived records are
+never edited. Events: `dependency_replaced {from, to, by: "replace-dep"|"add"}` on each moved job, and
+`job_replaced {to, moved[]}` on the old one.
 
 Events append one JSON object per line:
 
@@ -883,6 +906,8 @@ On the wire an event is `{v, dir:"event", t:<kind>, id, ts, data}` with `data` =
 | `attention_acked` | `reason, source` |
 | `progress_updated` *(category `progress`)* | the `.progress` object above |
 | `progress_half` *(category `progress`)* | `eta_lo_s, eta_hi_s, elapsed_active_s` |
+| `dependency_replaced` | `from, to, by: replace-dep\|add` |
+| `job_replaced` | `to, moved[]` (job ids) |
 
 Notes:
 - `review_cycle_started` currently carries `reviewers` (not `pending_reviewers`), and `findings_routed`

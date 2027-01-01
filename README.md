@@ -155,6 +155,24 @@ mother resume <id> "Use option B (LRU). The traffic pattern is recency-skewed."
 Or, from inside tmux: hit your bound key (default `prefix Space`) and use the
 switcher.
 
+## Dependencies and replaced jobs
+
+`mother add --depends-on ID[,ID...]` keeps a job `queued` until each dependency has succeeded **and** its work has
+reached the branch this job builds on. A PR merged into some other branch does not count until a later PR carries it
+there; `mother status <id>` names both branches. A dependency in another repo must reach that repo's default branch.
+
+A job cancelled and added again gets a new id, and its dependents still name the old one. Add the replacement with
+`--replaces` to move them in the same step:
+
+```bash
+mother add --replaces <old-id> --plan-file plan.md --repo my-service --branch fix/slug
+mother replace-dep <old-id> <new-id> --dry-run   # for jobs already added
+mother replace-dep <old-id> <new-id>
+```
+
+Queued, awaiting, failed and cancelled dependents move; ready, running and succeeded ones are reported and left.
+`mother retry` needs no move: it keeps the job id.
+
 ## Maintenance mode and upgrades (`mother drain` / `undrain` / `upgrade`)
 
 `mother drain [--reason TEXT]` writes `$MOTHER_ROOT/runner/drain.json` (0600: `since`, `by`, `reason`). While it

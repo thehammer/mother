@@ -28,12 +28,17 @@
 #   gh api repos/<o>/<r>/commits/<sha>/check-runs
 #       Prints the {"check_runs": [...]} registered with gh_mock_set_check_runs,
 #       else {"check_runs": []}.
+#   gh api repos/<o>/<r>/compare/<sha>...<branch>
+#       Always {"status":"diverged"} (not contained).
+#   gh api repos/<o>/<r>
+#       {"default_branch":"main"}.
 #   gh pr checks <url> --json name,state,bucket
 #       Prints the JSON array registered with gh_mock_set_pr_checks, else [].
 #
 # PR fixtures are STATEFUL: `pr ready` / `pr edit` mutate the fixture file, so a
 # later `pr view --json isDraft,body` reflects what Mother did. New fixtures
-# default to isDraft=false, body="".
+# default to isDraft=false, body="", baseRefName="main" (plus mergeCommit/mergedAt
+# when MERGED).
 #
 # Failure knob: GH_MOCK_FAIL_DRAFT=1 makes `pr view ... --json <fields incl.
 # isDraft>` and `pr ready` exit 1 (a gh outage that only affects draft handling;
@@ -47,6 +52,7 @@
 # Fixture helpers (call from tests):
 #   gh_mock_set_pr <url> <state> <headRefName> [commit-sha ...]
 #   gh_mock_set_pr_draft <url> <true|false>
+#   gh_mock_set_pr_base <url> <branch>
 #   gh_mock_set_pr_cross <url> <true|false>   isCrossRepository (a fork PR when true)
 #   gh_mock_remove_pr <url>                   `gh pr view <url>` fails until set again
 #   gh_mock_set_pr_body <url> <text>
@@ -131,6 +137,11 @@ case "${1:-} ${2:-}" in
         if [ -f "$f" ]; then cat "$f"; else echo "[]"; fi
         ;;
     "api "*)
+        case "${2:-}" in
+            repos/*/*/compare/*) echo '{"status":"diverged"}'; exit 0 ;;
+            repos/*/*/*) ;;
+            repos/*/*) echo '{"default_branch":"main"}'; exit 0 ;;
+        esac
         csha=$(printf '%s' "${2:-}" | sed -n 's|.*/commits/\([^/]*\)/check-runs.*|\1|p')
         if [ -n "$csha" ]; then
             if [ -f "$root/check-runs/$csha.json" ]; then cat "$root/check-runs/$csha.json"; else echo '{"check_runs":[]}'; fi
@@ -162,8 +173,19 @@ gh_mock_set_pr() {
         commits=$(printf '%s' "$commits" | jq -c --arg s "$sha" '. + [{oid: $s}]')
     done
     jq -nc --arg state "$state" --arg head "$head" --argjson commits "$commits" \
-        '{state: $state, headRefName: $head, commits: $commits, isDraft: false, body: ""}' \
+        '{state: $state, headRefName: $head, commits: $commits, isDraft: false, body: "",
+          baseRefName: "main"}
+         + (if $state == "MERGED"
+            then {mergeCommit: {oid: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}, mergedAt: "2026-09-10T12:00:00Z"}
+            else {mergeCommit: null, mergedAt: null} end)' \
         > "$MOTHER_ROOT/gh/pr/$(_gh_mock_key "$url").json"
+}
+
+# gh_mock_set_pr_base <url> <branch>   the PR's baseRefName (default main)
+gh_mock_set_pr_base() {
+    local f tmp; f=$(_gh_mock_pr_file "$1") || return 1
+    tmp="$f.tmp.$$"
+    jq --arg b "$2" '.baseRefName = $b' "$f" > "$tmp" && mv "$tmp" "$f"
 }
 
 # _gh_mock_pr_file <url> — fixture path (fails when none registered).
