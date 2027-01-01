@@ -400,6 +400,26 @@ behavior change. Resume a cost-capped job with
 - `MOTHER_WORKER_MCP_CONFIG` (default: plugin's `templates/worker-mcp.json`) — override the MCP allowlist file; put servers a background worker genuinely needs here.
 - `MOTHER_SHARED_RATES_PATH` (default `~/.claude/model-rates.json`) — where `mother-usage publish-rates` writes the shared rate table (consumed by Bishop).
 
+### Delivery report
+
+`mother delivery --from <when> [--to <when>]` reports how jobs turn into merged PRs. `<when>` is
+`14d`, `2w`, `36h` or `YYYY-MM-DD`; dates are UTC days and a `--to` date includes the whole day.
+A job is in the report when its `finished_at` is in the range and it matches every filter
+(`--branch-prefix`, `--label`, `--project`, `--repo`); live and archived jobs count alike.
+`--format json` gives the same data, and `--no-github` skips every `gh` call.
+
+The report writes nothing and caches nothing, so it makes about three `gh` calls per PR. Every
+figure says how many items it covers. Anything unreadable is `unknown` (`null` in JSON), never 0.
+
+| Figure | Definition |
+|---|---|
+| First-pass PR checks | One verdict per PR: the `pull_request` Actions runs on the PR's first head commit, at attempt 1, created between the PR opening and its merge or close. passed / (passed + failed). A check that skipped its work counts as passed. |
+| Rework | Every job on a PR after its first (all its jobs, in range or not; a job with no PR URL joins by repo and head branch). Rework inside one job is counted separately. A follow-up that opened its own PR is not recognised. |
+| Open to merge | `mergedAt - createdAt` for merged PRs, split by whether a changed path ends in `.swift` (unknown when the 100-file list is cut off and holds none). |
+| Job duration | Creation to the later of finish and last event (teardown and other bookkeeping events aside), split into waiting before start, worker, rework, gates, reviews, other and waiting after start. |
+| Waiting to merge | Now: open, non-draft PRs whose jobs have all ended, the latest successfully (ignores the range, not the filters). For merged PRs: last job's end to merge. |
+| Cost | Per job, per merged PR (all its jobs) and all-in (all report spend / merged PRs). A missing cost is unknown; "at least" marks incomplete or missing amounts. |
+
 ## Reliability behaviors
 
 Mother runs unattended for long stretches and the agents it spawns aren't
