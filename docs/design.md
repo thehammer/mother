@@ -811,6 +811,11 @@ give a red blocking gate back to the worker's session (`gating` â†’ `gate_fix` â
 attempts run out. Observe mode never touches the PR and never holds: the job ends with `gates.status: failed`.
 Observe has no fix turn under conservative posture, for pipeline jobs or with `MOTHER_GATES_OBSERVE_FIX=0`.
 
+**Blocking review findings need an answer.** With `lenses.mode: observe` the wave runs once; blocking findings get one
+answer turn (`review_rework`, `mother finding answer`), and any still unanswered hold the job `review_hold` (off:
+`MOTHER_LENSES_OBSERVE_FIX=0`). Observe-mode gates still never hold. Reviews that did not run never hold; they are
+reported as `review_wave.outcome` `not_run` / `incomplete`. No finding or reason text is on the wire.
+
 ### New job keys
 
 All optional; absent until the producing feature runs. Existing keys keep their types.
@@ -896,8 +901,10 @@ On the wire an event is `{v, dir:"event", t:<kind>, id, ts, data}` with `data` =
 | `reviewed` *(existing)* | `reviewer, finding_count, decision` |
 | `claims_verified` | `verified, refuted, unverified` |
 | `review_cycle_completed` *(existing)* | `cycle, decision, findings_count`, plus `coverage_gaps` for a wave |
-| `review_wave_completed` | `cycles, status` (`shipped\|held\|observed`) |
-| `review_rework_started` | `cycle, session_id, findings` (count sent to the worker), `mode: resume\|fresh_fallback` |
+| `review_wave_completed` | `cycles, status` (`shipped\|held\|observed`), `outcome` (`review_outcome` enum) |
+| `review_rework_started` | `cycle, session_id, findings` (count sent to the worker), `mode: resume\|fresh_fallback`, `purpose: "answer"` on the observe answer turn |
+| `review_answers_recorded` | `cycle, fixed, dismissed, unanswered` (once per checked cycle that had blocking findings) |
+| `succeeded` *(existing)* | for a job with lenses configured, gains `review` (`review_outcome` enum) and, when not empty or when no wave ran, `reviews_not_run[{lens, reason}]` |
 | `decision_opened` | `decision_id, kind, options[]` (option ids) |
 | `decision_resolved` | `decision_id, option, source` |
 | `resumed` *(existing)* | gains `option` and `source` |
@@ -914,6 +921,8 @@ Notes:
   is never emitted (`bin/mother-runner`). This table records the real names; `pending_reviewers` is
   added additively by HC-14.
 - `gate_result.result` is `passed|failed|skipped|unavailable`. `unavailable` is never reported as `passed`.
+- `review_outcome` is `unanswered|not_run|incomplete|not_applicable|answered|clean|overridden` (`overridden` only on
+  `succeeded`, after `override_open`). `not_applicable` means every lens was out of scope or removed by the plan.
 - Reviewer names are `archie:adherence` and `perri:<lens>` (`perri:correctness`, `perri:phi-security`,
   `perri:tests`, `perri:ops-infra`).
 - New `runs.jsonl` run kinds are `gate_fix` and `review_rework`; lens stages are `review-perri:<lens>`.

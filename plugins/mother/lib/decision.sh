@@ -190,7 +190,8 @@ _decision_handler_gate_hold_override_open() {
             echo "mother: resume: could not mark $url ready; mark it ready by hand" >&2
         fi
     fi
-    _job_transition "$id" succeeded "$(jq -nc --arg pr "$url" '{pr_url: $pr, gates: "overridden"}')"
+    _job_transition "$id" succeeded "$(jq -nc --arg pr "$url" \
+        --argjson review "$(mother_review_succeeded_detail "$job_file")" '{pr_url: $pr, gates: "overridden"} + $review')"
     echo "$id: gates overridden; job succeeded"
 }
 
@@ -225,15 +226,21 @@ _decision_handler_review_hold_override_open() {
         cycle=$(jq -r '.review_wave.cycle // 0' "$job_file")
         merged="$MOTHER_ROOT/crew/$id/wave/c${cycle}/merged.json"
         wave=$(jq -c '.review_wave' "$job_file")
-        mother_prbody_write_review "$url" "$merged" "$wave" 1 \
+        mother_prbody_write_review "$url" "$merged" "$wave" 1 "$(mother_answers_file "$id" "$cycle")" \
             || echo "mother: resume: could not write the review block into $url" >&2
-        if gh pr ready "$url" >/dev/null 2>&1; then
+        # Only a PR Mother keeps as a draft is marked ready: observe mode never
+        # changes a PR's draft state.
+        if ! jq -e '.crew.lenses.mode == "enforce" or .crew.gates.mode == "enforce"' "$job_file" >/dev/null 2>&1; then
+            :
+        elif gh pr ready "$url" >/dev/null 2>&1; then
             mother_event_append "$id" "pr_marked_ready" "$(jq -nc --arg url "$url" '{reason: "override", pr_url: $url}')"
         else
             mother_event_append "$id" "pr_draft_unverified" "$(jq -nc --arg url "$url" '{pr_url: $url, action: "ready", reason: "override"}')"
             echo "mother: resume: could not mark $url ready; mark it ready by hand" >&2
         fi
     fi
-    _job_transition "$id" succeeded "$(jq -nc --arg pr "$url" '{pr_url: $pr, review: "overridden"}')"
+    _job_transition "$id" succeeded "$(jq -nc --arg pr "$url" \
+        --argjson review "$(mother_review_succeeded_detail "$job_file")" \
+        '{pr_url: $pr} + $review + {review: "overridden"}')"
     echo "$id: review findings overridden; job succeeded"
 }

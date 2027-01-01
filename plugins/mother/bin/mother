@@ -85,6 +85,7 @@ source "$MOTHER_LIB_DIR/state.sh"
 [ -r "$MOTHER_LIB_DIR/replace-dep.sh" ]   && source "$MOTHER_LIB_DIR/replace-dep.sh"
 # shellcheck source=/dev/null
 [ -r "$MOTHER_LIB_DIR/prbody.sh" ]        && source "$MOTHER_LIB_DIR/prbody.sh"
+[ -r "$MOTHER_LIB_DIR/review_answers.sh" ] && source "$MOTHER_LIB_DIR/review_answers.sh"
 # shellcheck source=/dev/null
 source "$MOTHER_LIB_DIR/config.sh"
 # shellcheck source=/dev/null
@@ -1244,9 +1245,10 @@ cmd_list() {
                 (if (.state == "running" or .state == "awaiting") then ($pm[.id].label // "") else "" end),
                 (if (.state == "running" or .state == "awaiting") then ([($pm[.id].flags // [])[]?.reason] | join(",")) else "" end),
                 (if .state == "ready" then (.not_before // "") else "" end),
-                (if .state == "running" then ((.limiter_hold.code // "") | tostring) else "" end)
+                (if .state == "running" then ((.limiter_hold.code // "") | tostring) else "" end),
+                (if .state == "succeeded" then (.review_wave.outcome // "") else "" end)
             ] | map((. // "") | tostring | gsub("[\n\r\t]"; " ")) | join($us)' | \
-            while IFS="$_us" read -r id st activity current_tier repo iso origin actual_cost live_cost max_cost title kind adherence plabel pflags notbefore lhold; do
+            while IFS="$_us" read -r id st activity current_tier repo iso origin actual_cost live_cost max_cost title kind adherence plabel pflags notbefore lhold routcome; do
                 # The one plain status line (lib/status_line.sh): derived from live facts, not
                 # only the last-written limiter.wait marker.
                 local sphase sreason stext status_display=""
@@ -1313,6 +1315,12 @@ cmd_list() {
                 fi
                 # Limiter boundary hold (L4): the job is held (or about to be) at its next boundary.
                 [ -z "${lhold:-}" ] || state_display="$state_display [HELD]"
+                # A succeeded job that was not fully reviewed says so.
+                case "${routcome:-}" in
+                    not_run)    state_display="$state_display [REVIEWS-NOT-RUN]" ;;
+                    incomplete) state_display="$state_display [REVIEWS-INCOMPLETE]" ;;
+                    unanswered) state_display="$state_display [REVIEW-UNANSWERED]" ;;
+                esac
                 if [ -n "${pflags:-}" ]; then
                     # Flag markers show even when acked (an ack hides the
                     # needs-attention item, not the fact).
@@ -1570,8 +1578,9 @@ MOTHER_WAVE_CYCLES_JQ='
     else . end'
 
 # _status_review_wave_section <job_file> — the `=== review wave ===` block of
-# `mother status`: states, counts and costs from `.review_wave`. The findings
-# themselves are rendered from the local side files after it.
+# `mother status`: the outcome first, then states, counts and costs from
+# `.review_wave`, each blocking finding's answer and the reviews that did not
+# run. The findings themselves are rendered from the local side files after it.
 _status_review_wave_section() {
     local job_file="$1"
     jq -e '(.review_wave | type) == "object"' "$job_file" >/dev/null 2>&1 || return 0
@@ -1579,8 +1588,16 @@ _status_review_wave_section() {
     jq -r '
         def usd: if . == null then "-" else "$\(.)" end;
         .review_wave as $w
-        | "  Mode:      \($w.mode // "enforce")"
-            + (if $w.mode == "observe" then " (observe: recorded only, never blocks)" else "" end),
+        | (if $w.outcome == null then empty
+           else "  Outcome:   " + ({
+                  unanswered: "unanswered (blocking findings have no answer)",
+                  not_run: "not_run (reviews did not run)",
+                  incomplete: "incomplete (some reviews did not run)",
+                  not_applicable: "not_applicable (no lens applies to this change)",
+                  answered: "answered (every blocking finding has an answer)",
+                  clean: "clean (no blocking findings)"}[$w.outcome] // $w.outcome) end),
+          "  Mode:      \($w.mode // "enforce")"
+            + (if $w.mode == "observe" then " (observe: one answer turn for blocking findings; lenses are not re-run)" else "" end),
           "  Status:    \($w.status // "-")  cycle \($w.cycle // 0) (cap \($w.cycle_cap // "?") per run)"
             + (if $w.decision != null then "  decision \($w.decision)" else "" end),
           "  Budget:    \($w.spent_usd // 0 | usd) spent of \($w.budget_usd | usd)"
@@ -1594,7 +1611,37 @@ _status_review_wave_section() {
           "  Coverage gaps: \($w.coverage_gaps // 0)",
           "  Claims:    verified \($w.claims.verified // 0), refuted \($w.claims.refuted // 0), unverified \($w.claims.unverified // 0)"
     ' "$job_file"
+    _status_review_answers "$job_file"
     echo
+}
+
+# _status_review_answers <job_file> — the current cycle's findings with their
+# checked answers, what earlier cycles were answered, and the lenses that did
+# not run. Reasons come from the local answers files.
+_status_review_answers() {
+    local job_file="$1" id cycle k file doc
+    id=$(jq -r '.id' "$job_file")
+    cycle=$(jq -r '.review_wave.cycle // 0' "$job_file")
+    if [ "$(jq -r '(.review_wave.findings // []) | length' "$job_file")" != "0" ]; then
+        doc=$(mother_answers_doc "$(mother_answers_file "$id" "$cycle")")
+        echo "  Answers:"
+        jq -r --argjson d "$doc" '.review_wave.findings[]
+            | "    \(.id) [\(.lenses | join(","))] "
+              + (if .answer == "fixed" then "fixed \((.commit // "")[0:7])"
+                 elif .answer == "dismissed" then "dismissed: \($d.answers[.id].reason // "")"
+                 else "unanswered" end)' "$job_file"
+    fi
+    k=1
+    while [ "$k" -lt "$cycle" ]; do
+        file=$(mother_answers_file "$id" "$k")
+        [ -s "$file" ] && jq -r --argjson k "$k" '.answers | to_entries[]
+            | "    cycle \($k) \(.key) answered \(.value.answer)"
+              + (if .value.answer == "dismissed" then ": \(.value.reason // "")"
+                 else " \((.value.commit // "")[0:7])" end)' "$file" 2>/dev/null
+        k=$((k + 1))
+    done
+    jq -r '(.review_wave.not_run // []) | if length == 0 then empty
+        else "  Not run:   " + (map("\(.lens) (\(.reason))") | join(", ")) end' "$job_file"
 }
 
 # _status_gates_section <id> <job_file> — the `=== gates ===` block of `mother
@@ -1745,7 +1792,7 @@ cmd_status() {
         fi
         if [ "$activity" = "review_hold" ]; then
             echo ""
-            echo "⚠️  [REVIEW-HELD] The review wave held this job before the PR was marked ready."
+            echo "⚠️  [REVIEW-HELD] The review wave held this job. Do not merge until you have decided."
             jq -r '.question // empty' "$job_file" | sed 's/^/   /'
             echo ""
         fi
@@ -5600,6 +5647,80 @@ cmd_check() {
     echo "$cid: $st"
 }
 
+# mother finding answer <finding-id> --fixed [--commit SHA] [--job ID]
+# mother finding answer <finding-id> --dismissed --reason "TEXT" [--job ID]
+# mother finding list [--job ID]
+# The worker's answers to the blocking findings of the job's current review-wave
+# cycle. Mother checks them after the turn (lib/review_answers.sh).
+cmd_finding() {
+    local sub="${1:-}" fid="" job="${MOTHER_JOB_ID:-}" kind="" commit="" reason=""
+    [ $# -gt 0 ] && shift
+    case "$sub" in
+        answer|list) ;;
+        *) _die "finding: usage: mother finding answer <finding-id> --fixed [--commit SHA] | --dismissed --reason TEXT [--job ID] ; mother finding list [--job ID]" ;;
+    esac
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --fixed)     [ -z "$kind" ] || _die "finding: give one of --fixed or --dismissed"; kind=fixed; shift ;;
+            --dismissed) [ -z "$kind" ] || _die "finding: give one of --fixed or --dismissed"; kind=dismissed; shift ;;
+            --commit)    [ $# -ge 2 ] || _die "--commit needs a value"; commit="$2"; shift 2 ;;
+            --reason)    [ $# -ge 2 ] || _die "--reason needs a value"; reason="$2"; shift 2 ;;
+            --job)       [ $# -ge 2 ] || _die "--job needs a value"; job="$2"; shift 2 ;;
+            -*)          _die "unknown flag for finding: $1" ;;
+            *)           [ -z "$fid" ] || _die "finding: one finding id only"; fid="$1"; shift ;;
+        esac
+    done
+    [ -n "$job" ] || _die "finding: no job (pass --job or run inside a worker with MOTHER_JOB_ID)"
+    _job_exists "$job" || _die "no such job: $job"
+
+    local f cycle required
+    f=$(_job_path "$job")
+    cycle=$(jq -r '.review_wave.cycle // 0' "$f")
+    [ "$cycle" != "0" ] || _die "finding: job $job has no review wave"
+    required=$(mother_answers_required "$MOTHER_ROOT/crew/$job/wave/c$cycle/merged.json")
+
+    if [ "$sub" = "list" ]; then
+        local doc
+        doc=$(mother_answers_doc "$(mother_answers_file "$job" "$cycle")")
+        printf '%s' "$required" | jq -r --argjson d "$doc" --argjson n "$cycle" '
+            if length == 0 then "no findings need an answer in review cycle \($n)"
+            else .[] | "\(.id) [\((.lenses // []) | join(","))] for \(.target) \(.location // "-"): \(.summary // "" | gsub("[\r\n]+"; " "))"
+                       + "  (" + ($d.answers[.id].answer // "no answer") + ")" end'
+        return 0
+    fi
+
+    [ -n "$fid" ] || _die "finding answer: which finding? (mother finding list)"
+    local target valid
+    valid=$(printf '%s' "$required" | jq -r '[.[].id] | join(", ")')
+    if ! printf '%s' "$required" | jq -e --arg id "$fid" 'any(.[]; .id == $id)' >/dev/null; then
+        _die "finding: unknown finding '$fid' in review cycle $cycle of job $job; valid ids: ${valid:-none}"
+    fi
+    [ "$(jq -r '.state' "$f")" = "running" ] || _die "finding: job $job is not running; answers are taken during the worker's turn"
+
+    case "$kind" in
+        fixed)
+            local wd full
+            wd=$(jq -r '.work_dir // .repo_path // empty' "$f")
+            [ -n "$wd" ] && [ -d "$wd" ] || wd="."
+            if [ -z "$commit" ]; then
+                commit=$(git -C "$wd" rev-parse HEAD 2>/dev/null) || _die "finding: cannot read HEAD in $wd; pass --commit SHA"
+            fi
+            [[ "$commit" =~ ^[0-9a-fA-F]{4,40}$ ]] || _die "finding: --commit must be a commit sha"
+            full=$(git -C "$wd" rev-parse --verify --quiet "$commit^{commit}" 2>/dev/null) && commit="$full"
+            reason="" ;;
+        dismissed)
+            target=$(mother_answers_target "$required" "$fid")
+            [ "$target" != "human" ] || _die "finding: $fid is for a person to decide and cannot be dismissed; fix it, or leave it for the operator"
+            reason=$(mother_answers_clean_reason "$reason")
+            [ -n "$reason" ] || _die "finding: --dismissed needs a --reason that is not blank"
+            commit="" ;;
+        *) _die "finding answer: pass --fixed or --dismissed" ;;
+    esac
+    mother_answers_record "$job" "$cycle" "$fid" "$kind" "$reason" "$commit" \
+        || _die "finding: could not record the answer for $job"
+    echo "$fid: $kind"
+}
+
 cmd_gates() {
     local sub="${1:-}"
     [ $# -gt 0 ] && shift
@@ -5945,6 +6066,8 @@ Usage:
                                               (run the repo's .mother/crew.yml quality gates)
   mother check CRITERION-ID [--done|--open] [--evidence SHA|TEST] [--job ID]
                                               (tick an acceptance criterion; job defaults to $MOTHER_JOB_ID)
+  mother finding answer FINDING-ID --fixed [--commit SHA] | --dismissed --reason TEXT [--job ID]
+  mother finding list [--job ID]              (answer the blocking review findings of the current wave cycle)
   mother gates check [--repo PATH] [--ref REF]  (validate .mother/crew.yml at a ref)
   mother doctor                              (dependency checks + crew config check)
   mother heavy xcode|swift|rust|heavy [--timeout SECS] [--note TEXT] -- CMD...
@@ -6768,6 +6891,7 @@ main() {
         gates)             cmd_gates "$@" ;;
         checkpoint)        cmd_checkpoint "$@" ;;
         check)             cmd_check "$@" ;;
+        finding)           cmd_finding "$@" ;;
         doctor)            cmd_doctor "$@" ;;
         heavy)             cmd_heavy "$@" ;;
         resume)            cmd_resume "$@" ;;

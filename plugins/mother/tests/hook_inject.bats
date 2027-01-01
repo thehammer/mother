@@ -385,3 +385,60 @@ _run_hook_focus() {
     [ "$status" -eq 0 ]
     [ -z "$output" ]
 }
+
+# ---------------------------------------------------------------------------
+# Review outcomes: a finished job that was not fully reviewed says so, and a
+# review hold is announced with the first line of its question.
+
+# _review_events <json-array> — a fake CLI that returns exactly these events,
+# each stamped a minute old.
+_review_events() {
+    local plugin; plugin=$(_make_fake_plugin_root "review-events")
+    printf '%s' "$1" | jq -c --arg ts "$(_ts_ago 60)" 'map(. + {ts: $ts})' > "$MOTHER_ROOT/fake-events.json"
+    rm -f "$RUNNER_DIR/cli-path"
+    export CLAUDE_PLUGIN_ROOT="$plugin"
+    unset MOTHER_CLI NOSTROMO_FOCUS_TAG NOSTROMO_PTY_ID
+}
+
+_line_for() { printf '%s\n' "$output" | grep -F -- "$1"; }
+
+@test "a succeeded line says when reviews did not run, only partly ran, or left findings unanswered" {
+    _review_events '[
+      {"kind":"succeeded","job_id":"j-nr","title":"T-NOTRUN","detail":{"pr_url":"https://x/1","review":"not_run","reviews_not_run":[{"lens":"tests","reason":"posture"}]}},
+      {"kind":"succeeded","job_id":"j-in","title":"T-INCOMPLETE","detail":{"review":"incomplete"}},
+      {"kind":"succeeded","job_id":"j-un","title":"T-UNANSWERED","detail":{"review":"unanswered"}},
+      {"kind":"succeeded","job_id":"j-cl","title":"T-CLEAN","detail":{"review":"clean"}},
+      {"kind":"succeeded","job_id":"j-an","title":"T-ANSWERED","detail":{"review":"answered"}},
+      {"kind":"succeeded","job_id":"j-na","title":"T-NA","detail":{"review":"not_applicable"}}]'
+    _run_hook
+    [ "$status" -eq 0 ]
+    echo "$output"
+
+    _line_for T-NOTRUN | grep -F 'reviews did not run' >/dev/null
+    [[ "$(_line_for T-NOTRUN)" != *"some reviews"* ]]
+    [[ "$(_line_for T-NOTRUN)" == *"https://x/1"* ]]
+    _line_for T-INCOMPLETE | grep -F 'some reviews did not run' >/dev/null
+    _line_for T-UNANSWERED | grep -F 'blocking review findings unanswered' >/dev/null
+    local t
+    for t in T-CLEAN T-ANSWERED T-NA; do
+        [[ "$(_line_for "$t")" != *"did not run"* ]]
+        [[ "$(_line_for "$t")" != *"unanswered"* ]]
+    done
+}
+
+@test "a review hold is announced with only the first line of its question; other awaiting_input events stay quiet" {
+    _review_events '[
+      {"kind":"awaiting_input","job_id":"j-rh","title":"T-REVIEWHOLD","detail":{"paused_reason":"review_hold","question":"Do not merge yet: 1 blocking review finding has no answer (f1).\nSECOND_LINE_MARKER\nTHIRD_LINE_MARKER"}},
+      {"kind":"awaiting_input","job_id":"j-us","title":"T-USERQ","detail":{"paused_reason":"user","question":"USER_QUESTION_MARKER"}},
+      {"kind":"awaiting_input","job_id":"j-qu","title":"T-QUOTA","detail":{"paused_reason":"quota_5h","question":"QUOTA_MARKER"}}]'
+    _run_hook
+    [ "$status" -eq 0 ]
+    echo "$output"
+
+    _line_for T-REVIEWHOLD | grep -F 'Do not merge yet: 1 blocking review finding has no answer (f1).' >/dev/null
+    [[ "$output" != *"SECOND_LINE_MARKER"* ]]
+    [[ "$output" != *"THIRD_LINE_MARKER"* ]]
+    [[ "$output" != *"T-USERQ"* ]]
+    [[ "$output" != *"USER_QUESTION_MARKER"* ]]
+    [[ "$output" != *"T-QUOTA"* ]]
+}

@@ -106,7 +106,8 @@ count=$(printf '%s' "$events" | jq 'length' 2>/dev/null || echo 0)
 relevant=$(printf '%s' "$events" | jq -c '
     map(select(.kind == "running" or .kind == "pr_opened"
             or .kind == "succeeded" or .kind == "failed"
-            or .kind == "cancelled" or .kind == "cancel_requested"))
+            or .kind == "cancelled" or .kind == "cancel_requested"
+            or (.kind == "awaiting_input" and .detail.paused_reason == "review_hold")))
 ')
 relevant_count=$(printf '%s' "$relevant" | jq 'length' 2>/dev/null || echo 0)
 [ "$relevant_count" = "0" ] && exit 0
@@ -121,6 +122,13 @@ formatted=$(printf '%s' "$relevant" | jq -r '
       + (if (.detail.pr_url // "") != "" then " — " + .detail.pr_url else "" end)
       + (if (.detail.reason // "") != "" then " (" + .detail.reason + ")" else "" end)
       + (if (.detail.exit_code // null) != null then " (exit " + (.detail.exit_code | tostring) + ")" else "" end)
+      + (if .kind == "succeeded" then
+             ({not_run: " (reviews did not run)",
+               incomplete: " (some reviews did not run)",
+               unanswered: " (blocking review findings unanswered)"}[.detail.review // ""] // "")
+         elif .kind == "awaiting_input" then
+             " — " + ((.detail.question // "") | split("\n") | first // "")
+         else "" end)
 ')
 
 # Emit the block. Claude will see this as context for its next reply.

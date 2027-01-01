@@ -10,3 +10,6 @@ before the PR is marked ready for human review. So:
   it, run the relevant tests, commit, and push to the same branch. Never open a second PR. Then stop;
   Mother re-runs the gates and the wave.
 - If you are confident a finding is wrong, leave the code as it is and say why in your final message.
+- Record an answer for each finding Mother sends back:
+  `mother finding answer <finding-id> --fixed [--commit SHA]` or
+  `mother finding answer <finding-id> --dismissed --reason "TEXT"`.
