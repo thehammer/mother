@@ -1978,7 +1978,7 @@ _wave_turn_never_started=0
 # shared by the enforce rework and the observe answer turn. Returns 0 when the
 # run completed; 1 when it stopped (the normal post-exit path takes over).
 _wave_turn() {
-    local n="$1" file="$2" count="$3" extra="$4" restore="$5" sid spawned=0
+    local n="$1" file="$2" count="$3" extra="$4" restore="$5" sid spawned=0 fell_back=0
     _wave_turn_never_started=0
 
     # The run that produced this head is over: record it before the next spawn.
@@ -1992,7 +1992,14 @@ _wave_turn() {
     _spawn_and_wait resume "$file" && spawned=1
     last_run_kind=review_rework
 
-    if _gates_spawn_failed_immediately "$spawned"; then
+    # A resume that could not start gets one fresh session; if that cannot
+    # start either, the turn never happened.
+    while _gates_spawn_failed_immediately "$spawned"; do
+        if [ "$fell_back" = "1" ]; then
+            _wave_turn_never_started=1
+            break
+        fi
+        fell_back=1
         if [ "$spawned" = "1" ]; then
             _record_run_usage_for_last_spawn "failed" review_rework '{"resume_failed": true}'
             mother_recompute_job_cost "$id" 2>/dev/null || true
@@ -2005,8 +2012,7 @@ _wave_turn() {
         _spawn_and_wait fresh && spawned=1
         spawn_prompt_prefix_file=""
         next_session_id=""
-        ! _gates_spawn_failed_immediately "$spawned" || _wave_turn_never_started=1
-    fi
+    done
     rm -f "$file"
     _pr_draft_ok_url=""
 
