@@ -962,7 +962,8 @@ _preview_post_exit() {
 # record the outcome as `.gates` plus gates_started / gate_result /
 # gates_completed events.
 #
-# Observe (HC-06) never changes state, failure_reason, the PR or any prompt.
+# Observe (HC-06) sends blocking failures back to the same worker session (fix
+# turns), but never touches the PR and never holds the job.
 # Enforce (HC-08, `.crew.gates.mode == "enforce"`, non-pipeline jobs) keeps the
 # PR a draft, sends blocking failures back to the same worker session, and on
 # exhaustion holds the job (`awaiting`/`gate_hold`) with a decision. It never
@@ -1014,6 +1015,18 @@ _run_heading_for_success() {
         return 1
     fi
     return 0
+}
+
+# True when the last run's own result event is an API error (a 429 can exit 0
+# with `subtype: success`). Prints its classification.
+_run_result_api_error() {
+    local c
+    c=$(mother_classify_exit "$log_path" "$log_offset_at_spawn" 1 2>/dev/null) || return 1
+    printf '%s' "$c" | jq -e '
+        (.api_error_status != null)
+        and (.reason | IN("api_error","rate_limited","api_overloaded","billing","auth_error"))' \
+        >/dev/null 2>&1 || return 1
+    printf '%s' "$c"
 }
 
 # True when this job's gates are enforced: crew mode enforce, gates enabled,
@@ -1145,16 +1158,63 @@ _gates_run_attempt() {
     return 0
 }
 
+# Configured gates.max_attempts (non-numeric or 0 means 3).
+_gates_max_attempts() {
+    local max
+    max=$(jq -r '.crew.gates.max_attempts // 3' "$job_file" 2>/dev/null) || max=3
+    case "$max" in ''|*[!0-9]*|0) max=3 ;; esac
+    echo "$max"
+}
+
+# The activity (JSON) to restore after gating: never a gate or review sub-state.
+_gates_restore_activity() {
+    local act
+    act=$(jq -c '.activity // null' "$job_file" 2>/dev/null) || act=null
+    case "$act" in
+        '"gating"'|'"gate_fix"'|'"gate_hold"'|'"review_wave"'|'"review_rework"'|'"review_hold"') act=null ;;
+    esac
+    printf '%s' "$act"
+}
+
+# _run_gates_observe — observe mode: red blocking gates go back to the worker's
+# session (the same fix turn as enforce), but the PR is never touched and the
+# job is never held: still red after the last attempt is only recorded in
+# `.gates`. No fix turn under conservative posture, for pipeline jobs, or with
+# MOTHER_GATES_OBSERVE_FIX=0.
 _run_gates_observe() {
     _gates_applicable || return 0
-    _gates_outcome=presented
-    local max_attempts posture prev_activity
-    max_attempts=$(jq -r '.crew.gates.max_attempts // 3' "$job_file" 2>/dev/null) || max_attempts=3
-    prev_activity=$(jq -c '.activity // null' "$job_file" 2>/dev/null) || prev_activity=null
+    local max limit posture orig_activity n rc
     posture=$(_resolve_posture 2>/dev/null) || posture=normal
     [ -n "$posture" ] || posture=normal
+    # `.gates.max_attempts` records the configured number; `limit` is what applies.
+    max=$(_gates_max_attempts)
+    limit="$max"
+    if [ "$posture" = "conservative" ] || [ "${MOTHER_GATES_OBSERVE_FIX:-1}" = "0" ] \
+       || [ "$(jq -r '.kind // ""' "$job_file" 2>/dev/null)" = "pipeline" ]; then
+        limit=1
+    fi
+    orig_activity=$(_gates_restore_activity)
+    n=$(_gates_start_attempt "$limit")
     _gates_extra_json='{}'
-    _gates_run_attempt 1 "$max_attempts" observe "$prev_activity" "$posture"
+    _gates_outcome=stopped
+    while :; do
+        _gates_run_attempt "$n" "$max" observe "$orig_activity" "$posture"
+        # A cancel or a newer supervisor that arrived while the gates ran wins.
+        _gates_still_ours || return 0
+        # An API-error run did no work: no fix turn (it would move the log
+        # offset and hide the error); the post-exit path fails the job.
+        _run_result_api_error >/dev/null && return 0
+        [ "$_gates_status" = "failed" ] && [ "$n" -lt "$limit" ] || break
+        rc=0
+        _gates_fix "$n" "$limit" "$orig_activity" || rc=$?
+        # The fix run did not finish: the post-exit path decides the job's state.
+        [ "$rc" -ne 1 ] || return 0
+        # rc 2: no fix turn could be started.
+        [ "$rc" -eq 0 ] || break
+        _finalize_pr_url
+        n=$((n + 1))
+    done
+    _gates_outcome=presented
     return 0
 }
 
@@ -1175,13 +1235,13 @@ _gates_skip_once() {
 }
 
 # Outcome of the last _run_gates: skipped (no gates ran), presented (passed,
-# incomplete or observe: the PR may be presented), held (gate_hold) or stopped
+# incomplete, or red in observe mode), held (gate_hold) or stopped
 # (cancel, pause, a newer supervisor, a fix run that did not finish).
 _gates_outcome=skipped
 # pr_marked_ready reason of gates that passed while a review wave was pending.
 _pr_ready_reason=""
 
-# _run_gates — the post-run gate step: enforce loop or observe pass.
+# _run_gates — the post-run gate step: enforce loop or observe loop.
 _run_gates() {
     _gates_outcome=skipped
     _gates_skip_once && return 0
@@ -1211,7 +1271,7 @@ _gates_pr_url() {
 _gates_start_attempt() {
     local max="$1" prev n=1
     if [ "${run_activity_at_start:-}" = "continuation" ]; then
-        prev=$(jq -r 'if .gates.effective_mode == "enforce" and .gates.status == "failed"
+        prev=$(jq -r 'if (.gates.effective_mode | IN("enforce", "observe")) and .gates.status == "failed"
                       then (.gates.attempt // 0) else 0 end' "$job_file" 2>/dev/null) || prev=0
         case "$prev" in ''|*[!0-9]*) prev=0 ;; esac
         n=$((prev + 1))
@@ -1275,10 +1335,17 @@ _gates_write_fix_prompt() {
             [ -n "$hint" ] && printf 'Hint: %s\n\n' "$hint"
         done
         printf -- '---\n\n'
-        printf 'Fix the cause of each failure above, then commit and push to the same branch (`%s`).\n' "$branch"
-        printf 'Do not open a second PR. Never suppress a check, add a baseline or ignore entry, or skip a test\n'
-        printf 'to turn a gate green, unless the plan says to. Once you have pushed, stop: Mother re-runs the\n'
-        printf 'gates. This was attempt %s of %s.\n' "$n" "$max"
+        local then_do="commit and push to the same branch (\`$branch\`).
+Do not open a second PR." done_when="pushed"
+        if _gates_job_no_pr; then
+            then_do="commit on the same branch (\`$branch\`).
+This job has no PR: do not push."
+            done_when="committed"
+        fi
+        printf 'Fix the cause of each failure above, then %s\n' "$then_do"
+        printf 'Never suppress a check, add a baseline or ignore entry, or skip a test to turn a gate green,\n'
+        printf 'unless the plan says to. Once you have %s, stop: Mother re-runs the gates.\n' "$done_when"
+        printf 'This was attempt %s of %s.\n' "$n" "$max"
     } >"$file" 2>/dev/null
 }
 
@@ -1470,13 +1537,9 @@ _run_gates_enforce() {
     local max posture orig_activity n
     posture=$(_resolve_posture 2>/dev/null) || posture=normal
     [ -n "$posture" ] || posture=normal
-    max=$(jq -r '.crew.gates.max_attempts // 3' "$job_file" 2>/dev/null) || max=3
-    case "$max" in ''|*[!0-9]*|0) max=3 ;; esac
+    max=$(_gates_max_attempts)
     [ "$posture" = "conservative" ] && max=1
-    orig_activity=$(jq -c '.activity // null' "$job_file" 2>/dev/null) || orig_activity=null
-    case "$orig_activity" in
-        '"gating"'|'"gate_fix"'|'"gate_hold"'|'"review_wave"'|'"review_rework"'|'"review_hold"') orig_activity=null ;;
-    esac
+    orig_activity=$(_gates_restore_activity)
     n=$(_gates_start_attempt "$max")
     _gates_extra_json=$(jq -nc --arg r "${gates_budget_reset_by:-}" \
         'if $r != "" then {budget_reset_by: $r} else {} end')
@@ -1490,6 +1553,8 @@ _run_gates_enforce() {
         _gates_run_attempt "$n" "$max" enforce "$orig_activity" "$posture"
         # A cancel or a newer supervisor that arrived while the gates ran wins.
         _gates_still_ours || break
+        # As in observe; also no `gh pr ready` or hold for an API-error run.
+        _run_result_api_error >/dev/null && break
         case "$_gates_status" in
             passed|incomplete) _gates_present "$_gates_status"; _gates_outcome=presented; break ;;
         esac
@@ -2065,10 +2130,13 @@ _run_review_wave() {
                 _wave_locked_update '.review_wave.status = "stopped"' || true
                 return 0 ;;
         esac
+        # An observe-gates fix turn does no draft handling of its own, and the
+        # wave may still own this PR's draft state.
+        _gates_ensure_draft
     done
 }
 
-# _run_post_run_checks — gates (enforce loop or observe), then the review wave
+# _run_post_run_checks — gates (enforce or observe loop), then the review wave
 # when one applies. Runs before the sandbox stop and the main-dir restore.
 _run_post_run_checks() {
     _ckpt_final post_run_checks
@@ -4582,9 +4650,9 @@ fi
 # full contract. Sets the global `pr_url`.
 _finalize_pr_url
 
-# Quality gates: observe records only; enforce keeps the PR a draft, runs
-# same-session fix turns and holds on exhaustion (state awaiting, handled by
-# the paused exit below). Then, in a repo with review lenses, the review wave
+# Quality gates: both modes run same-session fix turns on red blocking gates.
+# Enforce also keeps the PR a draft and holds on exhaustion (state awaiting,
+# handled by the paused exit below). Then, in a repo with review lenses, the review wave
 # (HC-14) before the PR is marked ready. Before the sandbox stop (sandbox gates
 # reuse the sandbox) and before the main-dir restore (HEAD must still be the
 # job branch).
@@ -4775,11 +4843,7 @@ fi
 # when it failed the job, 1 when the result is not an API error.
 _fail_on_api_error_result() {
     local c d
-    c=$(mother_classify_exit "$log_path" "$log_offset_at_spawn" 1 2>/dev/null) || return 1
-    printf '%s' "$c" | jq -e '
-        (.api_error_status != null)
-        and (.reason | IN("api_error","rate_limited","api_overloaded","billing","auth_error"))' \
-        >/dev/null 2>&1 || return 1
+    c=$(_run_result_api_error) || return 1
     d=$(printf '%s' "$c" | jq -c --argjson code "${exit_code:-0}" '. + {exit_code: $code}')
     _append_metrics "failed" "$d"
     _transition failed "$d"

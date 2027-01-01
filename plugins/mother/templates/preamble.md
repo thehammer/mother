@@ -115,6 +115,19 @@ using the command `CLAUDE.md` gives for targeted runs. Push, and don't wait for 
 repo's required check is the merge gate. Never launch the repo's full suite "just to be safe" when CI covers it.
 Repos without such a note are unchanged (the RWX section still applies to them).
 
+## Repos with quality gates (`.mother/crew.yml`)
+
+If the repo's `.mother/crew.yml` declares gates (`gates.checks`), Mother runs them for you:
+
+- Run only the tests for what you changed, plus the formatter or linter on those files.
+- Do not run the gates (`mother gates run`), the full suite or the repo's pre-PR check, even if
+  the repo's doc says to. Mother runs the gates once on your pushed head.
+- If a blocking gate fails, Mother sends you the output in this same session. Fix the cause, push
+  to the same branch and stop.
+- In your final message, say which tests you ran.
+
+A plan's explicit acceptance criteria still apply.
+
 ## Containers and test infrastructure
 
 `COMPOSE_PROJECT_NAME` is already exported into your environment, scoped to
@@ -153,13 +166,10 @@ doc (linked from its `CLAUDE.md`) has the exact commands, timings and gotchas. R
   `.rwx/sandboxes/patch-rejected.diff`, and re-run. Never commit a `.rej`.
 - Give long execs `timeout: 600000` on the Bash call. Anything longer than ~10 minutes belongs
   in an `rwx run`, not one exec.
-- **Before opening a PR**, run the repo's pre-PR RWX check (the repo doc names it; otherwise
-  `rwx run .rwx/pr-checks.yml --wait --fail-fast`). If the wait outlives your Bash call,
-  re-attach with `rwx results <run-id> --wait --fail-fast`. Fix real failures; list known
-  flakes you hit in the PR body.
-- **Quality gates:** if this repo has `.mother/crew.yml`, run `mother gates run` before claiming
-  done; it uses the same checks Mother will run. Fix what it reports as failed and re-run. A gate
-  shown as `unavailable` did not run; say so in your final message rather than calling it passed.
+- **Before opening a PR** in a repo **without** quality gates in `.mother/crew.yml`, run the repo's
+  pre-PR RWX check (the repo doc names it; otherwise `rwx run .rwx/pr-checks.yml --wait --fail-fast`).
+  If the wait outlives your Bash call, re-attach with `rwx results <run-id> --wait --fail-fast`. Fix
+  real failures; list known flakes you hit in the PR body.
 - **If RWX is unavailable** (`rwx` missing, `rwx whoami` fails, sandbox setup fails twice): say
   so in your final message and the PR body ("tests not run in RWX: <error>"). Use the local
   Docker stack only if it works, and say that you did. If you can't run tests anywhere,

@@ -936,18 +936,32 @@ true), where: any|sandbox (default any), timeout_s 1..3600 (default 900), hint <
   `.gates.override`, `gates_overridden`, PR-body note, `gh pr ready`, `succeeded`; `cancel` = `cmd_cancel`.
   The runner never runs adherence on a job whose `.gates.status` is `failed`; the adherence prompt gets a
   `## Gate results` section (names and results only).
+- **Who runs what.** Gates run once, by Mother. In a repo with `.mother/crew.yml` the worker prompt
+  (`templates/preamble.md`) says: run only the tests for what you changed plus the formatter/linter on those
+  files, never `mother gates run`, the full suite or the pre-PR check; a red blocking gate comes back to the
+  same session as a fix turn. `mother gates run` stays for people.
 - **Observe mode in the job lifecycle (HC-06).** `_run_gates_observe` (`mother-run-job`) runs right after
   `_finalize_pr_url`, before `_rwx_post_exit` and the main-dir restore/lock release (HEAD must still be
   the job branch). It runs only when the job has `.crew.gates`, `MOTHER_GATES_ENABLED` is not `0`, the run
   is heading for success (exit 0, or reaped after a final result), the job isn't cancelled or `awaiting`,
-  and this supervisor still owns `worker_pid`. It sets `activity=gating`, emits `gates_started`, runs
-  `mother_gates_run … --attempt 1 --allow-unpushed` (logs in `$MOTHER_ROOT/crew/<id>/gates/1/`), emits one
-  `gate_result` per result and `gates_completed`, writes `.gates` and restores the previous `activity`.
-  It never changes `state`, `failure_reason`, the PR or a prompt. Pipeline jobs in an enforce repo stay on
-  this path (`.gates.mode = "enforce"`, `.gates.effective_mode = "observe"`). A gate run that produces no result is
-  recorded `incomplete`, never `passed`. `mother status <id>` renders a `=== gates ===` section (the only
-  place excerpts appear, read from the side files); `mother list` shows `[gating]`.
-- **Settings:** `MOTHER_GATES_ENABLED=0` makes `gates run` a no-op (`{"status":"disabled"}`) and
+  and this supervisor still owns `worker_pid`. Each attempt `n` sets `activity=gating`, emits `gates_started`,
+  runs `mother_gates_run … --attempt n` (`--allow-unpushed` for `no_pr` jobs only; logs in
+  `$MOTHER_ROOT/crew/<id>/gates/<n>/`), emits one `gate_result` per result and `gates_completed`, writes
+  `.gates` and restores the previous `activity` (never a gate or review sub-state).
+  **Fix turn:** a `failed` attempt below the limit calls the same `_gates_fix` as enforce (`activity: gate_fix`,
+  resume the session with the red gates, excerpts and hints, usage row `run_kind: gate_fix`), re-reads the PR url
+  and gates again. The limit is `max_attempts` (non-numeric or 0 = 3), and 1 (no fix turn) under `conservative`,
+  for pipeline jobs, or with `MOTHER_GATES_OBSERVE_FIX=0`; `.gates.max_attempts` still records the configured
+  number. In both modes a run whose result event is an API error (`_run_result_api_error`) gets no fix turn,
+  PR-ready or hold: the post-exit path fails the job. A continuation keeps counting attempts. A fix run that does not finish (cancel, await, failure, idle
+  reap) leaves the job's state to the normal post-exit path. Observe never touches the PR (no draft, ready or body
+  edit), never holds and never emits `gates_exhausted` or a decision: still red at the limit ends `succeeded`
+  with `.gates.status: failed`. Pipeline jobs in an enforce repo stay on this path (`.gates.mode = "enforce"`,
+  `.gates.effective_mode = "observe"`). A gate run that produces no result is recorded `incomplete`, never
+  `passed`. `mother status <id>` renders a `=== gates ===` section (the only place excerpts appear, read from the
+  side files); `mother list` shows `[gating]` / `[GATES-FIXING]`.
+- **Settings:** `MOTHER_GATES_OBSERVE_FIX=0` (also settable in `config.env`; default on) turns off the observe
+  fix turn. `MOTHER_GATES_ENABLED=0` makes `gates run` a no-op (`{"status":"disabled"}`) and
   skips the add-time snapshot. `MOTHER_PHI_REPOS` (default `admin-portal referral-monitor`, also
   settable in `config.env`) forces `phi_sensitive: true` for those repo names.
 

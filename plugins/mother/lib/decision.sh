@@ -142,7 +142,7 @@ _decision_handler_gate_hold_escalate() {
     esac
     esc=$(jq -r '(.escalation_count // 0) + 1' "$job_file")
     red=$(mother_gates_red_json "$job_file" | jq -r 'join(", ")')
-    summary="The operator escalated this job to $next after quality gates stayed red: $red. Fix the cause of each failing gate (run \`mother gates run\` to see them), then commit and push to the same branch. Do not open a second PR."
+    summary="The operator escalated this job to $next after quality gates stayed red: $red. Fix the cause of each failing gate (\`mother status $id\` shows their output), then commit and push to the same branch. Do not open a second PR."
     mother_job_update "$id" '
         .state = "ready"
         | .current_tier = $tier

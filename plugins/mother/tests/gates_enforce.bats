@@ -633,6 +633,8 @@ _ge_contract() {
     [ "$(_ge_job_json "$id" '.escalation_count')" = "1" ]
     [ -n "$(_ge_job_json "$id" '.pending_answer // ""')" ]
     [[ "$(_ge_job_json "$id" '.pending_answer')" == *"fixme"* ]]
+    # Mother runs the gates; the escalated worker is not told to.
+    [[ "$(_ge_job_json "$id" '.pending_answer')" != *"mother gates run"* ]]
     # A fresh gate budget for the stronger attempt.
     [ "$(_ge_job_json "$id" '.gates.attempt')" = "0" ]
     [ "$(_ge_job_json "$id" '.decision.resolved_at != null')" = "true" ]
@@ -934,26 +936,258 @@ fine"
 }
 
 # ---------------------------------------------------------------------------
-# Observe mode is untouched
+# Observe mode: Mother runs the gates and gives the same-session fix turn, but
+# never touches the PR, holds or asks for a decision.
 
-@test "observe mode never touches the PR: no draft handling, no ready, no body edit, no fix run" {
-    local id="g-o1"
+# _ge_observe_job <id> <max_attempts> <check-json>... — an observe-mode PR job.
+_ge_observe_job() {
+    local id="$1" max="$2" crew
+    shift 2
+    crew=$(GE_MAX="$max" _ge_crew "$@" | jq -c '.gates.mode = "observe"')
     _ge_pr "$id"
     gh_mock_set_pr_body "$GE_PR" "UNTOUCHED_BODY"
-    local crew
-    crew=$(GE_MAX=3 _ge_crew "$(_ge_check bad "$GE_FAIL_CMD")" | jq -c '.gates.mode = "observe"')
     _ge_job "$id" ".crew = $crew"
+}
+
+_ge_observe_fixme() { _ge_check fixme "$GE_FIXME_RUN" "{\"hint\":\"$GE_HINT\"}"; }
+
+# _ge_assert_pr_untouched — no draft change, no ready, no body edit.
+_ge_assert_pr_untouched() {
+    [ -z "$(_ge_undo_calls)" ]
+    [ -z "$(_ge_ready_calls)" ]
+    _ge_assert_not grep -qE '^pr edit ' "$MOTHER_ROOT/mock-gh-calls"
+    [ "$(gh_mock_pr_draft "$GE_PR")" = "false" ]
+    [ "$(gh_mock_pr_body "$GE_PR")" = "UNTOUCHED_BODY" ]
+}
+
+# _ge_assert_no_hold <id> — observe never holds, exhausts or presents a PR.
+_ge_assert_no_hold() {
+    _ge_ev "$1" '[.[] | select(.kind == "gates_exhausted" or .kind == "decision_opened" or .kind == "awaiting_input" or .kind == "pr_marked_ready" or .kind == "pr_marked_draft")] | length == 0'
+    [ "$(_ge_job_json "$1" '.decision // "none"')" = "none" ]
+    [ "$(_ge_job_json "$1" '[(.attention // [])[] | select(.reason == "decision_awaiting")] | length')" = "0" ]
+}
+
+# _ge_assert_single_run <id> — one worker invocation, one gate pass, no fix turn.
+_ge_assert_single_run() {
+    [ "$(_ge_job_json "$1" '.state')" = "succeeded" ]
+    [ "$(_ge_claude_count)" = "1" ]
+    _ge_ev "$1" '[.[] | select(.kind == "gates_started")] | length == 1'
+    _ge_ev "$1" '[.[] | select(.kind == "gate_fix_started")] | length == 0'
+    _ge_assert_no_hold "$1"
+}
+
+@test "observe mode never touches the PR: no draft handling, no ready, no body edit, even across fix turns" {
+    local id="g-o1"
+    _ge_observe_job "$id" 3 "$(_ge_check bad "$GE_FAIL_CMD")"
     _ge_run "$id"
 
     [ "$(_ge_job_json "$id" '.state')" = "succeeded" ]
     [ "$(_ge_job_json "$id" '.gates.status')" = "failed" ]
     [ "$(_ge_job_json "$id" '.gates.effective_mode')" = "observe" ]
-    [ "$(_ge_claude_count)" = "1" ]
+    [ "$(_ge_claude_count)" = "3" ]
     [ -z "$(_ge_undo_calls)" ]
     [ -z "$(_ge_ready_calls)" ]
     [ -z "$(_ge_edit_calls)" ]
     [ "$(gh_mock_pr_body "$GE_PR")" = "UNTOUCHED_BODY" ]
-    _ge_ev "$id" '[.[] | select(.kind == "gate_fix_started" or .kind == "gates_exhausted" or .kind == "pr_marked_ready" or .kind == "pr_marked_draft" or .kind == "decision_opened")] | length == 0'
+    _ge_ev "$id" '[.[] | select(.kind == "gates_exhausted" or .kind == "pr_marked_ready" or .kind == "pr_marked_draft" or .kind == "decision_opened")] | length == 0'
+}
+
+@test "observe: a red gate is sent back to the worker's own session once, attempt 2 passes and the job succeeds" {
+    local id="g-o2"
+    _ge_observe_job "$id" 3 "$(_ge_observe_fixme)"
+    _ge_behave 2 "$GE_FIX_SNIPPET"
+    _ge_run "$id"
+
+    [ "$(_ge_job_json "$id" '.state')" = "succeeded" ]
+    [ "$(_ge_claude_count)" = "2" ]
+    local sid; sid=$(_ge_argv_flag 1 --session-id)
+    [ -n "$sid" ]
+    [ "$(_ge_argv_flag 2 --resume)" = "$sid" ]
+    _ge_assert_not _ge_argv_has 2 --session-id
+    grep -qF "fixme" "$MOTHER_ROOT/stdin.2"
+    grep -qF "$GE_MARKER" "$MOTHER_ROOT/stdin.2"
+    grep -qF "$GE_HINT" "$MOTHER_ROOT/stdin.2"
+
+    [ "$(_ge_job_json "$id" '.gates.status')" = "passed" ]
+    [ "$(_ge_job_json "$id" '.gates.attempt')" = "2" ]
+    [ "$(_ge_job_json "$id" '.gates.max_attempts')" = "3" ]
+    [ "$(_ge_job_json "$id" '.gates.mode')" = "observe" ]
+    [ "$(_ge_job_json "$id" '.gates.effective_mode')" = "observe" ]
+    [ "$(_ge_job_json "$id" '.current_tier')" = "tier_0" ]
+    [ "$(_ge_job_json "$id" '.escalation_count')" = "0" ]
+    [ "$(_ge_job_json "$id" '.retry_count')" = "0" ]
+    [ "$(_ge_job_json "$id" '.activity // "none"')" != "gate_fix" ]
+    [ "$(_ge_job_json "$id" '.activity // "none"')" != "gating" ]
+    _ge_ev "$id" '[.[] | select(.kind == "gates_started") | .detail.attempt] == [1, 2]'
+    _ge_ev "$id" '[.[] | select(.kind == "gate_fix_started") | .detail] | length == 1 and .[0].mode == "resume" and .[0].red == ["fixme"]'
+    jq -s -e --arg id "$id" '[.[] | select(.job_id == $id and .run_kind == "gate_fix")] | length == 1' \
+        "$MOTHER_ROOT/metrics/runs.jsonl" >/dev/null
+
+    _ge_assert_pr_untouched
+    _ge_assert_no_hold "$id"
+    _ge_assert_no_output_text "$id"
+    _ge_contract "$id"
+}
+
+@test "observe: gates still red at the attempt limit leave the job succeeded with failed gates, no hold, PR untouched" {
+    local id="g-o3"
+    _ge_observe_job "$id" 3 "$(_ge_observe_fixme)"
+    _ge_run "$id"
+
+    [ "$(_ge_job_json "$id" '.state')" = "succeeded" ]
+    [ "$(_ge_job_json "$id" '.failure_reason // "none"')" = "none" ]
+    [ "$(_ge_job_json "$id" '.paused_reason // "none"')" = "none" ]
+    [ "$(_ge_job_json "$id" '.gates.status')" = "failed" ]
+    [ "$(_ge_job_json "$id" '.gates.attempt')" = "3" ]
+    [ "$(_ge_job_json "$id" '.gates.max_attempts')" = "3" ]
+    [ "$(_ge_claude_count)" = "3" ]
+    _ge_ev "$id" '[.[] | select(.kind == "gates_started") | .detail.attempt] == [1, 2, 3]'
+    _ge_ev "$id" '[.[] | select(.kind == "gate_fix_started") | .detail.attempt] == [1, 2]'
+    _ge_assert_pr_untouched
+    _ge_assert_no_hold "$id"
+}
+
+@test "observe: a max_attempts of 0 means three attempts" {
+    local id="g-o4"
+    _ge_observe_job "$id" 0 "$(_ge_observe_fixme)"
+    _ge_run "$id"
+    [ "$(_ge_job_json "$id" '.state')" = "succeeded" ]
+    [ "$(_ge_claude_count)" = "3" ]
+    [ "$(_ge_job_json "$id" '.gates.attempt')" = "3" ]
+}
+
+@test "observe: passing gates get no fix turn" {
+    local id="g-o5"
+    _ge_observe_job "$id" 3 "$(_ge_check ok 'true')"
+    _ge_run "$id"
+    _ge_assert_single_run "$id"
+    [ "$(_ge_job_json "$id" '.gates.status')" = "passed" ]
+}
+
+@test "observe: incomplete gates (one unavailable, none red) get no fix turn" {
+    local id="g-o6"
+    _ge_observe_job "$id" 3 "$(_ge_check ok 'true')" "$(_ge_check sbx 'true' '{"where":"sandbox"}')"
+    _ge_run "$id"
+    _ge_assert_single_run "$id"
+    [ "$(_ge_job_json "$id" '.gates.status')" = "incomplete" ]
+}
+
+@test "observe: a failing advisory gate gets no fix turn" {
+    local id="g-o7"
+    _ge_observe_job "$id" 3 "$(_ge_check ok 'true')" "$(_ge_check style 'exit 1' '{"blocking":false}')"
+    _ge_run "$id"
+    _ge_assert_single_run "$id"
+    [ "$(_ge_result "$id" style result)" = "failed" ]
+}
+
+@test "observe under conservative posture: one attempt, no fix turn, configured max still recorded" {
+    local id="g-o8"
+    cat > "$_MOCK_BIN/bishop" <<'BISHOP'
+#!/usr/bin/env bash
+if [ "${1:-}" = "get" ] && [ "${2:-}" = "posture" ]; then
+    echo "conservative"
+fi
+exit 0
+BISHOP
+    chmod +x "$_MOCK_BIN/bishop"
+    export MOTHER_POSTURE_ENABLED=1
+    _ge_observe_job "$id" 3 "$(_ge_observe_fixme)"
+    _ge_run "$id"
+    _ge_assert_single_run "$id"
+    [ "$(_ge_job_json "$id" '.gates.status')" = "failed" ]
+    [ "$(_ge_job_json "$id" '.gates.posture')" = "conservative" ]
+    [ "$(_ge_job_json "$id" '.gates.max_attempts')" = "3" ]
+}
+
+@test "observe: a pipeline job gets no fix turn" {
+    local id="g-o9"
+    _ge_observe_job "$id" 3 "$(_ge_observe_fixme)"
+    local merged
+    merged=$(jq '.kind = "pipeline" | .pipeline = {phase: "cody", review_cycle: 0}' "$JOBS_DIR/$id.json") \
+        && printf '%s' "$merged" > "$JOBS_DIR/$id.json"
+    _ge_run "$id"
+    [ "$(_ge_claude_count)" = "1" ]
+    [ "$(_ge_job_json "$id" '.gates.status')" = "failed" ]
+    [ "$(_ge_job_json "$id" '.gates.max_attempts')" = "3" ]
+    _ge_ev "$id" '[.[] | select(.kind == "gate_fix_started")] | length == 0'
+    _ge_assert_no_hold "$id"
+}
+
+@test "observe: MOTHER_GATES_OBSERVE_FIX=0 records the red gate with no fix turn" {
+    local id="g-o10"
+    export MOTHER_GATES_OBSERVE_FIX=0
+    _ge_observe_job "$id" 3 "$(_ge_observe_fixme)"
+    _ge_run "$id"
+    _ge_assert_single_run "$id"
+    [ "$(_ge_job_json "$id" '.gates.status')" = "failed" ]
+    [ "$(_ge_job_json "$id" '.gates.max_attempts')" = "3" ]
+}
+
+@test "observe: a cancel during a fix turn ends the job cancelled, with no further gate run" {
+    local id="g-o11"
+    _ge_observe_job "$id" 3 "$(_ge_observe_fixme)"
+    _ge_behave 2 'while [ ! -f "$ROOT/release" ]; do sleep 0.2; done'
+    _ge_bg_run "$id"
+    _ge_wait_activity "$id" gate_fix
+    local i
+    for i in $(seq 1 100); do
+        [ "$(_ge_claude_count)" = "2" ] && break
+        sleep 0.2
+    done
+    [ "$(_ge_claude_count)" = "2" ]
+
+    run mother cancel "$id"
+    echo "$output"
+    [ "$status" -eq 0 ]
+    wait "$GL_BG_PID" || true
+    GL_BG_PID=""
+
+    [ "$(_ge_job_json "$id" '.state')" = "cancelled" ]
+    [ "$(_ge_claude_count)" = "2" ]
+    _ge_ev "$id" '[.[] | select(.kind == "gates_started")] | length == 1'
+    _ge_ev "$id" '[.[] | select(.kind == "succeeded")] | length == 0'
+    _ge_assert_pr_untouched
+}
+
+@test "observe: a continued run keeps counting gate attempts instead of starting over" {
+    local id="g-o12"
+    _ge_observe_job "$id" 3 "$(_ge_observe_fixme)"
+    local merged
+    merged=$(jq '.activity = "continuation" | .continuation_count = 1
+                 | .gates = {mode: "observe", effective_mode: "observe", status: "failed",
+                             attempt: 1, max_attempts: 3, results: [], not_run: []}' "$JOBS_DIR/$id.json") \
+        && printf '%s' "$merged" > "$JOBS_DIR/$id.json"
+    _ge_run "$id"
+
+    [ "$(_ge_job_json "$id" '.state')" = "succeeded" ]
+    _ge_ev "$id" '[.[] | select(.kind == "gates_started") | .detail.attempt] == [2, 3]'
+    [ "$(_ge_claude_count)" = "2" ]
+    [ "$(_ge_job_json "$id" '.gates.attempt')" = "3" ]
+}
+
+@test "observe: an ordinary activity such as cody_rework is restored after a fix turn" {
+    local id="g-o13"
+    _ge_observe_job "$id" 3 "$(_ge_observe_fixme)"
+    local merged
+    merged=$(jq '.activity = "cody_rework"' "$JOBS_DIR/$id.json") && printf '%s' "$merged" > "$JOBS_DIR/$id.json"
+    _ge_behave 2 "$GE_FIX_SNIPPET"
+    _ge_run "$id"
+    [ "$(_ge_claude_count)" = "2" ]
+    [ "$(_ge_job_json "$id" '.gates.status')" = "passed" ]
+    [ "$(_ge_job_json "$id" '.activity')" = "cody_rework" ]
+}
+
+@test "observe: a leftover gating or gate_fix activity is never restored" {
+    local id act
+    for act in gating gate_fix; do
+        id="g-o14-$act"
+        _ge_observe_job "$id" 3 "$(_ge_check ok 'true')"
+        local merged
+        merged=$(jq --arg a "$act" '.activity = $a' "$JOBS_DIR/$id.json") && printf '%s' "$merged" > "$JOBS_DIR/$id.json"
+        _ge_run "$id"
+        [ "$(_ge_job_json "$id" '.gates.status')" = "passed" ]
+        [ "$(_ge_job_json "$id" '.activity // "none"')" != "$act" ]
+    done
 }
 
 # ---------------------------------------------------------------------------
@@ -1005,4 +1239,77 @@ fine"
     [ "$(_ge_result "$id" slow unavailable_reason)" = "gates_timeout" ]
     local block; block=$(gh_mock_last_body "$GE_PR" | _ge_block)
     [[ "$block" == *"**Gates incomplete: slow did not run**"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# A run whose result event is an API error did no work: no fix turn may resume
+# it (that would hide the error behind a later run), and the job fails with the
+# classified reason.
+
+# _ge_api_error_first_run — invocation 1 exits 0 with a 429 result event; any
+# later invocation would fix the gate and succeed.
+_ge_api_error_first_run() {
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"API Error: 429 rate_limit_error","total_cost_usd":0,"modelUsage":{}}' \
+        > "$MOTHER_ROOT/result-429.jsonl"
+    _ge_behave 1 'OUT_FILE="$ROOT/result-429.jsonl"'
+    _ge_behave 2 "$GE_FIX_SNIPPET"
+}
+
+# _ge_assert_rate_limited_no_fix <id>
+_ge_assert_rate_limited_no_fix() {
+    echo "state=$(_ge_job_json "$1" '.state') reason=$(_ge_job_json "$1" '.failure_reason') claude=$(_ge_claude_count)"
+    [ "$(_ge_claude_count)" = "1" ]
+    _ge_ev "$1" '[.[] | select(.kind == "gate_fix_started")] | length == 0'
+    [ "$(_ge_job_json "$1" '.state')" = "failed" ]
+    [ "$(_ge_job_json "$1" '.failure_reason')" = "rate_limited" ]
+    [ "$(_ge_job_json "$1" '.paused_reason // "none"')" = "none" ]
+    _ge_ev "$1" '[.[] | select(.kind == "succeeded" or .kind == "gates_exhausted" or .kind == "decision_opened")] | length == 0'
+}
+
+@test "observe: a run that ended in an API error gets no fix turn and fails rate_limited" {
+    local id="g-e1"
+    _ge_observe_job "$id" 3 "$(_ge_observe_fixme)"
+    _ge_api_error_first_run
+    _ge_run "$id"
+    _ge_assert_rate_limited_no_fix "$id"
+}
+
+@test "enforce: a run that ended in an API error gets no fix turn, fails rate_limited and its PR is not marked ready" {
+    local id="g-e2"
+    _ge_pr "$id"
+    _ge_job "$id" ".crew = $(_ge_crew "$(_ge_check fixme "$GE_FIXME_RUN" "{\"hint\":\"$GE_HINT\"}")")"
+    _ge_api_error_first_run
+    _ge_run "$id"
+    _ge_assert_rate_limited_no_fix "$id"
+    [ -z "$(_ge_ready_calls)" ]
+    _ge_ev "$id" '[.[] | select(.kind == "pr_marked_ready")] | length == 0'
+}
+
+# ---------------------------------------------------------------------------
+# What the fix turn is told to do with its fix
+
+@test "enforce: the fix prompt tells a no_pr job to commit and does not tell it to push" {
+    local id="g-p1"
+    touch "$MOTHER_ROOT/ge-no-pr-url"
+    _ge_job "$id" ".no_pr = true | .crew = $(_ge_crew "$(_ge_check fixme "$GE_FIXME_RUN")")"
+    _ge_behave 2 "$GE_FIX_SNIPPET"
+    _ge_run "$id"
+
+    [ "$(_ge_claude_count)" = "2" ]
+    grep -qi 'commit' "$MOTHER_ROOT/stdin.2"
+    # "do not push" is fine; any other mention of pushing is an instruction to.
+    run bash -c "sed -E 's/(do not|don.t|never|no need to) push(ed)?//Ig' '$MOTHER_ROOT/stdin.2' | grep -i 'push'"
+    echo "$output"
+    [ "$status" -eq 1 ]
+}
+
+@test "enforce: the fix prompt tells a PR job to commit and push" {
+    local id="g-p2"
+    _ge_pr "$id"
+    _ge_job "$id" ".crew = $(_ge_crew "$(_ge_check fixme "$GE_FIXME_RUN")")"
+    _ge_behave 2 "$GE_FIX_SNIPPET"
+    _ge_run "$id"
+
+    [ "$(_ge_claude_count)" = "2" ]
+    grep -qi 'commit and push' "$MOTHER_ROOT/stdin.2"
 }

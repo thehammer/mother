@@ -7,7 +7,7 @@
 #   mother gates run | check       (CLI)
 #   mother add                     (add-time .crew snapshot / validation)
 #   mother doctor                  (crew config section)
-#   templates/preamble.md          (tells workers to run `mother gates run`)
+#   templates/preamble.md          (workers test their own change; Mother runs the gates)
 #
 # Harness: a temp git repo with a BARE origin (main + a pushed feature branch),
 # and a fake `rwx` in mock-bin that records one argv line per call to
@@ -834,6 +834,26 @@ gates:
 # ---------------------------------------------------------------------------
 # Worker preamble
 
-@test "the worker preamble tells workers to run 'mother gates run'" {
-    grep -q 'mother gates run' "$_PLUGIN_DIR/templates/preamble.md"
+# _flat <file> — the file as one line with single spaces (the prose wraps).
+_flat() { tr '\n' ' ' < "$1" | tr -s ' '; }
+
+@test "the worker preamble tells workers in gated repos to test only their change and not to run the gates" {
+    local text; text=$(_flat "$_PLUGIN_DIR/templates/preamble.md")
+    [[ "$text" == *".mother/crew.yml"* ]]
+    [[ "$text" == *"Do not run the gates"* ]]
+    [[ "$text" == *"tests for what you changed"* ]]
+    [[ "$text" == *"mother gates run"* ]]
+}
+
+@test "no worker template tells a worker to run 'mother gates run'" {
+    local f text
+    for f in "$_PLUGIN_DIR"/templates/*; do
+        [ -f "$f" ] || continue
+        # Prohibitions are fine; any other "run `mother gates run`" is an instruction.
+        text=$(_flat "$f" | sed -E 's/([Dd]o not|[Dd]on.t|[Nn]ever) run `mother gates run`//g')
+        if printf '%s' "$text" | grep -qE '[Rr]un `mother gates run`'; then
+            echo "$f still tells the worker to run the gates" >&2
+            return 1
+        fi
+    done
 }
