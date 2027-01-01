@@ -924,7 +924,7 @@ _tree_snapshot() {
     run mother delivery --from 2026-01-01 --to 2026-01-31
     [ "$status" -eq 0 ]
     _out_has "Delivery report"
-    _out_has "2026-01-01 UTC to "
+    _out_has "2026-01-01 00:00 UTC to "
     printf '%s\n' "$output" | grep -Eq '2 jobs \(.*\), 2 PRs \(1 merged\)'
     local s
     for s in "First-pass PR checks" "Rework" "Open to merge" "Job duration" "Waiting to merge" "Cost"; do
@@ -941,4 +941,26 @@ _tree_snapshot() {
     via_mother=$(_normalized)
     J=$(mother-usage delivery --root "$MOTHER_ROOT" --from 2026-01-01 --to 2026-01-31 --format json)
     [ "$(_normalized)" = "$via_mother" ]
+}
+
+@test "duration: bookkeeping events written after the work ended do not extend it" {
+    _job done - "$(_t 10 10:00)" "$(_t 10 11:00)"
+    _ev done "$(_t 10 10:00)" worker_spawned
+    _ev done "$(_t 10 11:00)" final_result_observed
+    _ev done "$(_t 13 10:00)" teardown_completed
+    _jan --no-github
+    _is '.jobs_detail[0].duration_s == 3600'
+}
+
+@test "cost: a missing cost does not mark the per-job median \"at least\"" {
+    _job a - "$(_t 10 10:00)" "$(_t 10 11:00)" '.actual_cost_usd = 2.0'
+    _job b - "$(_t 10 10:00)" "$(_t 10 11:00)" 'del(.actual_cost_usd, .actual_cost_complete)'
+    run mother delivery --from 2026-01-01 --to 2026-01-31 --no-github
+    _out_has 'median $2.00, total at least $2.00'
+}
+
+@test "open-to-merge: the table says how many PRs had an unknown state" {
+    _job a 1 "$(_t 10 10:00)" "$(_t 10 11:00)"
+    run mother delivery --from 2026-01-01 --to 2026-01-31 --no-github
+    _out_has 'PR state unknown for 1'
 }

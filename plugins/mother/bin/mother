@@ -5507,6 +5507,19 @@ cmd_retro() {
     python3 "$usage_bin" "${args[@]}"
 }
 
+# ---------- delivery ----------
+#
+# mother delivery --from <when> [--to <when>] [filters] [--no-github] [--format table|json]
+#
+# Read-only: unlike cmd_retro it does NOT publish rates. Arguments are parsed (and
+# rejected with exit 2) by bin/mother-usage's `delivery` subcommand.
+cmd_delivery() {
+    command -v python3 >/dev/null 2>&1 || _die "delivery: python3 is required"
+    local usage_bin="$MOTHER_BIN_DIR/mother-usage"
+    [ -r "$usage_bin" ] || _die "delivery: bin/mother-usage not found at $usage_bin"
+    python3 "$usage_bin" delivery --root "$MOTHER_ROOT" "$@"
+}
+
 # ---------- help ----------
 
 # ---------- quality gates (.mother/crew.yml) ----------
@@ -5990,6 +6003,11 @@ Usage:
   mother teardowns [--drain] [--dry-run]      (list/retry pending worktree+docker teardowns)
   mother retro --since 60d|2w|36h|YYYY-MM-DD [--format table|json] [--backfill]
                                               (cost/outcome/failure retrospective report)
+  mother delivery --from <when> [--to <when>] [--branch-prefix P] [--label L] [--project P] [--repo R]
+                  [--no-github] [--format table|json]
+                                              (read-only: how jobs turn into merged PRs: first-pass PR
+                                              checks, rework, time to merge, job time, cost. <when> =
+                                              14d|2w|36h|YYYY-MM-DD, UTC; about three gh calls per PR)
   mother run --once
 
 Add options:
@@ -6781,6 +6799,7 @@ main() {
         backup)            cmd_backup "$@" ;;
         teardowns)         cmd_teardowns "$@" ;;
         retro)             cmd_retro "$@" ;;
+        delivery)          cmd_delivery "$@" ;;
         run)               cmd_run "$@" ;;
         help|-h|--help)    cmd_help ;;
         *) _die "unknown subcommand: $sub (try: mother help)" ;;
