@@ -813,7 +813,8 @@ Observe has no fix turn under conservative posture, for pipeline jobs or with `M
 
 **Blocking review findings need an answer.** With `lenses.mode: observe` the wave runs once; blocking findings get one
 answer turn (`review_rework`, `mother finding answer`), and any still unanswered hold the job `review_hold` (off:
-`MOTHER_LENSES_OBSERVE_FIX=0`). Observe-mode gates still never hold. Reviews that did not run never hold; they are
+`MOTHER_LENSES_OBSERVE_FIX=0`, which also leaves the PR body alone). A worker cannot dismiss a `target: human` or
+`phi-security` finding, and the PR body shows the text of fixed findings only. Observe-mode gates still never hold. Reviews that did not run never hold; they are
 reported as `review_wave.outcome` `not_run` / `incomplete`. No finding or reason text is on the wire.
 
 ### New job keys

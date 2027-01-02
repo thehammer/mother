@@ -710,11 +710,9 @@ BISHOP
     _rw_ev "$id" '[.[] | select(.kind == "review_rework_started" or .kind == "decision_opened" or .kind == "awaiting_input")] | length == 0'
     [ -z "$(_rw_undo_calls)" ]
     [ -z "$(_rw_ready_calls)" ]
-    # The only PR write is the one review block; the author's body is kept.
-    local body; body=$(gh_mock_pr_body "$RW_PR")
-    [[ "$body" == *"UNTOUCHED_BODY"* ]]
-    [ "$(printf '%s\n' "$body" | grep -c '<!-- mother:review -->')" = "1" ]
-    [ "$(printf '%s\n' "$body" | grep -c '<!-- /mother:review -->')" = "1" ]
+    # No review block: the PR body is left exactly as it was.
+    [ -z "$(_rw_edit_calls)" ]
+    [ "$(gh_mock_pr_body "$RW_PR")" = "UNTOUCHED_BODY" ]
 
     run mother status "$id"
     [ "$status" -eq 0 ]

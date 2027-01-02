@@ -15,7 +15,9 @@
 # The one place that says which findings need an answer.
 _MOTHER_ANSWERABLE_JQ='
     def is_answerable: .severity == "blocking" and ((.kind // "") | IN("lens_error", "merge_error", "coverage_gap") | not);
-    def answerable: [(.actionable // [])[] | select(is_answerable)];'
+    def answerable: [(.actionable // [])[] | select(is_answerable)];
+    # Only a person can decide a human-target or phi-security finding.
+    def is_dismissable: .target != "human" and (((.lenses // []) | index("phi-security")) == null);'
 
 # mother_answers_required <merged-json-file|""> — the findings that need an
 # answer, as a JSON array ([] when there is no merged file).
@@ -40,9 +42,22 @@ mother_answers_doc() {
     fi
 }
 
-# mother_answers_target <required-json> <finding-id> — who the finding is for.
-mother_answers_target() {
-    printf '%s' "$1" | jq -r --arg id "$2" 'first(.[] | select(.id == $id)) | .target // ""'
+# mother_answers_dismissable <required-json> <finding-id> — may a worker dismiss it?
+mother_answers_dismissable() {
+    printf '%s' "$1" | jq -e --arg id "$2" "$_MOTHER_ANSWERABLE_JQ"'
+        first(.[] | select(.id == $id)) | is_dismissable' >/dev/null
+}
+
+# mother_lenses_observe_fix — prints 0 when MOTHER_LENSES_OBSERVE_FIX=0 is set in
+# the environment or config.env, else 1.
+mother_lenses_observe_fix() {
+    (
+        if [ -z "${MOTHER_LENSES_OBSERVE_FIX:-}" ]; then
+            type mother_config_load >/dev/null 2>&1 || . "${BASH_SOURCE[0]%/*}/config.sh" 2>/dev/null
+            mother_config_load >/dev/null 2>&1
+        fi
+        if [ "${MOTHER_LENSES_OBSERVE_FIX:-1}" = "0" ]; then echo 0; else echo 1; fi
+    )
 }
 
 # mother_answers_clean_reason <text> — one line, no control characters, no HTML
@@ -98,11 +113,10 @@ _mother_answers_fix_ok() {
 # It checks that an answer exists and is well formed, not that a fix is right.
 mother_answers_check() {
     local required="$1" file="$2" wd="$3" reviewed="$4" pushed_branch="$5"
-    local doc fid target given reason commit answer full out='[]'
+    local doc fid given reason commit answer full out='[]'
     doc=$(mother_answers_doc "$file")
     while IFS= read -r fid; do
         [ -n "$fid" ] || continue
-        target=$(mother_answers_target "$required" "$fid")
         given=$(printf '%s' "$doc" | jq -r --arg id "$fid" '.answers[$id].answer // ""' 2>/dev/null)
         answer=unanswered
         full=""
@@ -112,8 +126,7 @@ mother_answers_check() {
                 full=$(_mother_answers_fix_ok "$wd" "$commit" "$reviewed" "$pushed_branch") && answer=fixed ;;
             dismissed)
                 reason=$(printf '%s' "$doc" | jq -r --arg id "$fid" '.answers[$id].reason // ""')
-                # Only a person can decide a human-target finding.
-                if [ -n "${reason// /}" ] && [ "$target" != "human" ]; then answer=dismissed; fi ;;
+                if [ -n "${reason// /}" ] && mother_answers_dismissable "$required" "$fid"; then answer=dismissed; fi ;;
         esac
         out=$(printf '%s' "$required" | jq -c --arg id "$fid" --arg a "$answer" --arg c "$full" --argjson out "$out" '
             $out + [first(.[] | select(.id == $id))
@@ -154,6 +167,7 @@ mother_review_succeeded_detail() {
         if (.crew.lenses | type) != "object" or (.kind // "") == "pipeline" then {}
         elif .review_wave.outcome != null then
             {review: .review_wave.outcome}
+            + (if (.review_wave.answers.dismissed // 0) > 0 then {dismissed: .review_wave.answers.dismissed} else {} end)
             + (if ((.review_wave.not_run // []) | length) > 0 then {reviews_not_run: .review_wave.not_run} else {} end)
         else {review: "not_run", reviews_not_run: []} end' "$1" 2>/dev/null || echo '{}'
 }

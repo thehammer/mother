@@ -1958,6 +1958,7 @@ _wave_write_rework_prompt() {
             printf 'After each fix, or when you leave a finding as it is, record your answer for the finding id:\n\n'
             printf '    mother finding answer <finding-id> --fixed [--commit SHA]\n'
             printf '    mother finding answer <finding-id> --dismissed --reason "TEXT"\n\n'
+            printf 'A finding from the phi-security lens cannot be dismissed: fix it, or leave it for the operator.\n\n'
         fi
         printf 'Fix each finding above, run the relevant tests, then commit and push to the same branch (`%s`).\n' "$branch"
         printf 'Do not open a second PR. If you are confident a finding is wrong, leave the code as it is and say\n'
@@ -2047,11 +2048,6 @@ _wave_rework() {
     _wave_turn "$n" "$file" "$sent_count" '{}' "$restore"
 }
 
-# Set by the run-start code when this run carries on an earlier one (idle
-# continuation, limiter release, checkpoint resume): it gets no second answer
-# turn if one is already on record.
-_wave_run_carries_on=0
-
 # _wave_write_answer_prompt <required-json> <file> — the observe-mode answer
 # turn: every finding that needs an answer, and how to record one.
 _wave_write_answer_prompt() {
@@ -2075,8 +2071,8 @@ _wave_write_answer_prompt() {
         printf 'For each finding, either fix it or dismiss it with a reason, then record that:\n\n'
         printf '    mother finding answer <finding-id> --fixed [--commit SHA]\n'
         printf '    mother finding answer <finding-id> --dismissed --reason "TEXT"\n\n'
-        printf 'A finding "for human" needs a person to decide: you cannot dismiss it. Fix it, or leave it\n'
-        printf 'for the operator. `mother finding list` shows the findings and your answers.\n\n'
+        printf 'A finding "for human" or from the phi-security lens needs a person to decide: you cannot dismiss\n'
+        printf 'it. Fix it, or leave it for the operator. `mother finding list` shows the findings and your answers.\n\n'
         if _gates_job_no_pr; then
             printf 'Commit any fix on the same branch (`%s`) before answering `--fixed`.\n' "$branch"
             printf 'This job has no PR: do not push.\n'
@@ -2091,11 +2087,13 @@ _wave_write_answer_prompt() {
 # _wave_answer_turn <cycle> <required-json> <restore-activity-json> — the one
 # observe-mode answer turn. Returns 0 completed, 1 stopped, 2 never started.
 _wave_answer_turn() {
-    local n="$1" required="$2" restore="$3" file count rc=0
+    local n="$1" required="$2" restore="$3" file count rc=0 advanced=false
+    ! _run_owed_commit_met || advanced=true
     file="$RUNNER_DIR/$id.reviewfix.$n.md"
     count=$(printf '%s' "$required" | jq 'length')
     _wave_write_answer_prompt "$required" "$file" || return 2
-    _wave_locked_update '.review_wave.answer_turn = {cycle: $n, state: "started"}' --argjson n "$n" || true
+    _wave_locked_update '.review_wave.answer_turn = {cycle: $n, state: "started", advanced: $a}' \
+        --argjson n "$n" --argjson a "$advanced" || true
     _review_rework_extra=$(jq -nc --argjson n "$n" --argjson f "$count" '{cycle: $n, findings_sent: $f, refuted_sent: 0}')
     _wave_turn "$n" "$file" "$count" '{"purpose":"answer"}' "$restore" || rc=$?
     # An API-error result follows the normal failure path, never a hold.
@@ -2149,6 +2147,9 @@ _wave_record_outcome() {
 # _wave_conclude — check the answers, then record the outcome. Every path that
 # ends a wave with a verdict calls this first.
 _wave_conclude() {
+    # Read now, while HEAD is still the job branch (a main-dir job restores later).
+    _wave_tree_clean=0
+    [ -n "$(git -C "${work_dir:-.}" status --porcelain --untracked-files=no 2>/dev/null)" ] || _wave_tree_clean=1
     _wave_record_answers
     _wave_record_outcome
 }
@@ -2197,8 +2198,8 @@ _wave_offer_answer_turn() {
 # _wave_observe <cycle> <restore-activity-json> — what observe mode does with
 # the cycle just run: at most one answer turn, then hold or ship.
 _wave_observe() {
-    local n="$1" restore="$2" required count fix_on=1
-    [ "${MOTHER_LENSES_OBSERVE_FIX:-1}" != "0" ] || fix_on=0
+    local n="$1" restore="$2" required count fix_on
+    fix_on=$(mother_lenses_observe_fix)
     # An API-error run did no work: nothing is presented or held for it.
     if _run_result_api_error >/dev/null; then
         _wave_stop
@@ -2430,6 +2431,28 @@ _emit_rework_advance_verified() {
          + (if $via != "" then {via: $via} else {} end)')"
 }
 
+# _run_owed_commit_met — would this run pass the rework-advance check so far?
+_run_owed_commit_met() {
+    [ "${run_had_artifact_at_start:-false}" = "true" ] || return 0
+    [ "$(jq -r '.review_wave.no_commit_ok == true' "$job_file" 2>/dev/null)" != "true" ] || return 0
+    local sha url
+    url=$(_gates_pr_url)
+    [ -z "$url" ] || [ "$url" = "${run_pr_url_at_start:-}" ] || return 0
+    sha=$(_run_remote_sha "${run_remote_ref:-}") || return 1
+    [ -n "$sha" ] && [ "$sha" != "${run_remote_sha_at_start:-}" ]
+}
+
+# _run_head_on_origin — the job's final commit is in its branch on origin. A
+# main-dir job's HEAD is already the operator's branch, so use the job branch.
+_run_head_on_origin() {
+    [ -n "${work_dir:-}" ] && [ -d "$work_dir" ] || return 1
+    local final remote_branch rev=HEAD
+    [ "${isolation:-worktree}" != "main-dir" ] || rev="refs/heads/$branch"
+    remote_branch=$(jq -r '.actual_branch // empty' "$job_file" 2>/dev/null)
+    final=$(git -C "$work_dir" rev-parse --verify -q "$rev" 2>/dev/null) || return 1
+    mother_remote_contains_commit "$work_dir" "${remote_branch:-$branch}" "$final"
+}
+
 # Returns 0 when the run may proceed to the ordinary artifact checks; returns 1
 # after having transitioned to failed (rework_no_new_commit) itself.
 _verify_run_advanced_or_fail() {
@@ -2452,6 +2475,16 @@ _verify_run_advanced_or_fail() {
 
     local ref="${run_remote_ref:-}" start_sha="${run_remote_sha_at_start:-}"
     local end_sha="" origin_check=ok
+
+    # Released from a review hold: guidance may need no new commit. A wave that
+    # then concluded clean or answered on a pushed head is the proof of work.
+    if [ "$(jq -r '.review_wave | .no_commit_ok == true
+                   and (.status == "shipped" or .status == "observed")
+                   and (.outcome == "clean" or .outcome == "answered")' "$job_file" 2>/dev/null)" = "true" ] \
+       && [ "${_wave_tree_clean:-0}" = "1" ] && _run_head_on_origin; then
+        _emit_rework_advance_verified "$ref" "$start_sha" "$(_run_remote_sha "$ref" || true)" review_released
+        return 0
+    fi
 
     if ! end_sha=$(_run_remote_sha "$ref"); then
         end_sha=""
@@ -4815,16 +4848,34 @@ detection work and operator confusion.
 # its next turn. If that session can't be resumed, fall back to a fresh spawn
 # that carries the answer the usual way.
 run_activity_at_start=$(jq -r '.activity // ""' "$job_file" 2>/dev/null)
-# A review outcome belongs to the run whose wave concluded. An answer turn on
-# record only carries over to a run that continues this one.
-_wave_run_carries_on=0
-if [ "$run_activity_at_start" = "continuation" ] || [ "${_resumed_from_ckpt:-0}" = "1" ] \
+# A review outcome belongs to the run whose wave concluded.
+#
+# The answer turn is per run, and only an idle-timeout continuation inherits it.
+# A run released from a limiter hold (or resumed from a checkpoint) gets its own:
+# what the replayed turn answers belongs to the old cycle, not to the next wave.
+#
+# `no_commit_ok` lets a run finish without a new commit (see
+# _verify_run_advanced_or_fail). It is granted to a run started by guidance on a
+# review hold, and to a run released from a park in an answer turn whose parked
+# run had already met that check. Releases and continuations keep it; any other
+# run (retry, rework) drops it.
+_wave_run_released=0
+if [ "${_resumed_from_ckpt:-0}" = "1" ] \
    || [ "$(jq -r '.resume_kind // ""' "$job_file" 2>/dev/null)" = "limiter_hold" ]; then
-    _wave_run_carries_on=1
+    _wave_run_released=1
 fi
+# A release keeps the parked run's `continuation` activity, so check it first.
+_wave_run_continues=0
+[ "$_wave_run_released" = "1" ] || [ "$run_activity_at_start" != "continuation" ] || _wave_run_continues=1
 if [ "$(jq -r '(.review_wave | type) == "object"' "$job_file" 2>/dev/null)" = "true" ]; then
-    _job_update "del(.review_wave.outcome, .review_wave.findings, .review_wave.answers, .review_wave.not_run)
-                 | if $_wave_run_carries_on == 1 then . else del(.review_wave.answer_turn) end"
+    _job_update "(.review_wave.status == \"held\" and .decision.kind == \"review_hold\"
+                   and (.pending_answer // \"\") != \"\") as \$guided
+                 | del(.review_wave.outcome, .review_wave.findings, .review_wave.answers, .review_wave.not_run)
+                 | if \$guided or ($_wave_run_released == 1 and .review_wave.answer_turn.advanced == true)
+                   then .review_wave.no_commit_ok = true
+                   elif $_wave_run_released == 1 or $_wave_run_continues == 1 then .
+                   else del(.review_wave.no_commit_ok) end
+                 | if $_wave_run_continues == 1 then . else del(.review_wave.answer_turn) end"
 fi
 _boundary_resume=0
 [ -n "${_resume_info_json:-}" ] || _resume_info_json='{}'

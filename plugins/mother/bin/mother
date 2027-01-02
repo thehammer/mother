@@ -1246,9 +1246,10 @@ cmd_list() {
                 (if (.state == "running" or .state == "awaiting") then ([($pm[.id].flags // [])[]?.reason] | join(",")) else "" end),
                 (if .state == "ready" then (.not_before // "") else "" end),
                 (if .state == "running" then ((.limiter_hold.code // "") | tostring) else "" end),
-                (if .state == "succeeded" then (.review_wave.outcome // "") else "" end)
+                (if .state == "succeeded" then (.review_wave.outcome // "") else "" end),
+                (if .state == "succeeded" and (.review_wave.answers.dismissed // 0) > 0 then .review_wave.answers.dismissed else "" end)
             ] | map((. // "") | tostring | gsub("[\n\r\t]"; " ")) | join($us)' | \
-            while IFS="$_us" read -r id st activity current_tier repo iso origin actual_cost live_cost max_cost title kind adherence plabel pflags notbefore lhold routcome; do
+            while IFS="$_us" read -r id st activity current_tier repo iso origin actual_cost live_cost max_cost title kind adherence plabel pflags notbefore lhold routcome ndismissed; do
                 # The one plain status line (lib/status_line.sh): derived from live facts, not
                 # only the last-written limiter.wait marker.
                 local sphase sreason stext status_display=""
@@ -1321,6 +1322,7 @@ cmd_list() {
                     incomplete) state_display="$state_display [REVIEWS-INCOMPLETE]" ;;
                     unanswered) state_display="$state_display [REVIEW-UNANSWERED]" ;;
                 esac
+                [ -z "${ndismissed:-}" ] || state_display="$state_display [DISMISSED:$ndismissed]"
                 if [ -n "${pflags:-}" ]; then
                     # Flag markers show even when acked (an ack hides the
                     # needs-attention item, not the fact).
@@ -1596,6 +1598,7 @@ _status_review_wave_section() {
                   not_applicable: "not_applicable (no lens applies to this change)",
                   answered: "answered (every blocking finding has an answer)",
                   clean: "clean (no blocking findings)"}[$w.outcome] // $w.outcome) end),
+          (if ($w.answers.dismissed // 0) > 0 then "  Dismissed: \($w.answers.dismissed)" else empty end),
           "  Mode:      \($w.mode // "enforce")"
             + (if $w.mode == "observe" then " (observe: one answer turn for blocking findings; lenses are not re-run)" else "" end),
           "  Status:    \($w.status // "-")  cycle \($w.cycle // 0) (cap \($w.cycle_cap // "?") per run)"
@@ -5684,6 +5687,9 @@ cmd_finding() {
         esac
     done
     [ -n "$job" ] || _die "finding: no job (pass --job or run inside a worker with MOTHER_JOB_ID)"
+    if [ "$sub" = "answer" ] && [ -n "${MOTHER_JOB_ID:-}" ] && [ "$job" != "$MOTHER_JOB_ID" ]; then
+        _die "finding: a worker can only answer its own job's findings ($MOTHER_JOB_ID), not $job"
+    fi
     _job_exists "$job" || _die "no such job: $job"
 
     local f cycle required
@@ -5703,7 +5709,7 @@ cmd_finding() {
     fi
 
     [ -n "$fid" ] || _die "finding answer: which finding? (mother finding list)"
-    local target valid
+    local valid
     valid=$(printf '%s' "$required" | jq -r '[.[].id] | join(", ")')
     if ! printf '%s' "$required" | jq -e --arg id "$fid" 'any(.[]; .id == $id)' >/dev/null; then
         _die "finding: unknown finding '$fid' in review cycle $cycle of job $job; valid ids: ${valid:-none}"
@@ -5722,8 +5728,8 @@ cmd_finding() {
             full=$(git -C "$wd" rev-parse --verify --quiet "$commit^{commit}" 2>/dev/null) && commit="$full"
             reason="" ;;
         dismissed)
-            target=$(mother_answers_target "$required" "$fid")
-            [ "$target" != "human" ] || _die "finding: $fid is for a person to decide and cannot be dismissed; fix it, or leave it for the operator"
+            mother_answers_dismissable "$required" "$fid" \
+                || _die "finding: $fid is for a person to decide (target human or the phi-security lens) and cannot be dismissed; fix it, or leave it for the operator"
             reason=$(mother_answers_clean_reason "$reason")
             [ -n "$reason" ] || _die "finding: --dismissed needs a --reason that is not blank"
             commit="" ;;

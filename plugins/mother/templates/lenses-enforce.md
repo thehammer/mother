@@ -13,3 +13,4 @@ before the PR is marked ready for human review. So:
 - Record an answer for each finding Mother sends back:
   `mother finding answer <finding-id> --fixed [--commit SHA]` or
   `mother finding answer <finding-id> --dismissed --reason "TEXT"`.
+  A finding from the `phi-security` lens, or one marked for a human, cannot be dismissed.

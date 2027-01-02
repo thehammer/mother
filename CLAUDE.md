@@ -231,7 +231,7 @@ All background behaviours can be disabled without redeploying:
 - `MOTHER_ADHERENCE_MAX_RUNS_PER_SHA=N` — adherence review spawns per job per PR head SHA before the runner flags the job for attention instead of looping (default: 3). `MOTHER_ADHERENCE_LOOP_THRESHOLD=N` (default 5) — reviews per hour on one job above which the `adherence_loop` needs-attention item / `mother doctor` warning appears.
 - `MOTHER_ADHERENCE_REVIEW_TIMEOUT=N` — backstop on one whole `mother adherence-review` run by the runner (default: 2400; rate-limit waits of up to ~900s plus the LLM run can legitimately take ~25 min). On expiry `_bounded_run` kills the review's whole process tree (recursive `pgrep -P`: TERM root then descendants, `MOTHER_BOUNDED_KILL_GRACE_S` (2) grace, then KILL), so no `claude`/`gh` child is orphaned. A timeout is inconclusive and **does not consume a `MOTHER_ADHERENCE_MAX_RUNS_PER_SHA` attempt** (the pre-review bump is rolled back); it increments `adherence_consecutive_timeouts` (reset by a conclusive pass/fail). `MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS=N` (default 5) timeouts in a row stop retrying: `adherence_capped` event (`reason: consecutive_timeouts`) and `needs_attention.reason = adherence_timeout_capped`.
 - `MOTHER_LENSES_ENABLED=0` — disable the HC-14 review wave: jobs with a `lenses` crew section behave as repos without one (gates, then `gh pr ready`, then post-PR adherence).
-- `MOTHER_LENSES_OBSERVE_FIX=0` — observe-mode lenses only (environment or `config.env`): no answer turn and no `review_hold` for unanswered blocking findings. The outcome is still recorded and shown.
+- `MOTHER_LENSES_OBSERVE_FIX=0` — observe-mode lenses only (environment or `config.env`): no answer turn, no `review_hold` for unanswered blocking findings and no review block in the PR body. The outcome is still recorded and shown.
 - `MOTHER_ADHERENCE_EFFORT=<low|medium|high|xhigh|max>` — pass `--effort` to the adherence-review `claude` invocation. Unset (default) means no `--effort` flag, i.e. today's behavior.
 - `MOTHER_TEARDOWN_PROBE_FAILED_MAX_DEFERRALS=N` — stalled passes before a `worktree_probe_failed` teardown is flagged (default: 2, about two hourly sweeps). Other stall reasons use `MOTHER_TEARDOWN_MAX_DEFERRALS`.
 - `MOTHER_TEARDOWN_PR_OPEN_ATTENTION_DAYS=N` — days a teardown may wait on an open PR before it is listed under needs-attention (default: 7).
@@ -1011,13 +1011,22 @@ one filter there) need an answer: `mother finding answer <id> --fixed [--commit 
 accepted only while the job is `running`, for the current cycle, stored in `crew/<id>/answers/c<N>.json` (not in
 `wave/c<N>/`, which the merge clears). Mother checks form, not correctness: `fixed` needs a commit on HEAD, not an
 ancestor of the reviewed head, and (PR jobs) on origin (`mother_remote_contains_commit`); `dismissed` needs a reason and
-is refused for `target: human`. **Observe** (`_wave_observe`): after the one cycle, one answer turn (`_wave_turn`, shared
+is refused for `target: human` and for any finding from the `phi-security` lens (checked again when Mother reads the
+answers file), and a worker can answer only its own job's findings. **Observe** (`_wave_observe`): after the one cycle, one answer turn (`_wave_turn`, shared
 with the enforce rework; `review_rework_started` `purpose: "answer"`), gates again if HEAD moved, then
 unanswered → `_wave_hold unanswered`, else `_wave_ship`. No turn under conservative posture,
-`MOTHER_LENSES_OBSERVE_FIX=0`, an API-error result (nothing is presented or held), or a continuation / limiter release /
-checkpoint resume that already has `answer_turn`. A gate hold after the turn still records the answers and the PR block.
+`MOTHER_LENSES_OBSERVE_FIX=0`, an API-error result (nothing is presented or held), or a continuation that already has
+`answer_turn`. A limiter release or checkpoint resume gets the turn again: the replayed turn answers the old cycle,
+not the wave that follows. A gate hold after the turn still records the answers and the PR block.
 Lenses are not re-run. Reviews that did not run never hold. Observe never changes draft state, and leaves the PR body
-alone for `clean` / `not_applicable`. The `succeeded` event carries `review` (`not_run` with `reviews_not_run: []` when
+alone for `clean` / `not_applicable`, and entirely under `MOTHER_LENSES_OBSERVE_FIX=0`. The PR body may be public:
+it shows the summary only of a `fixed` finding, otherwise lens, severity and id; no dismissal reasons; `@` stripped.
+A success with dismissals shows the count (`succeeded.dismissed`, `[DISMISSED:N]`, `mother status`).
+**No-commit release** (`.review_wave.no_commit_ok`): a run started by guidance on a `review_hold`, or released from a
+limiter park in an answer turn whose parked run had already met the advance check (`answer_turn.advanced`), passes the
+rework-advance check without a new commit when its wave ships `clean` or `answered`, no tracked file is left modified
+and HEAD is on origin. A retry or rework run drops the flag. Earlier cycles' entries in the PR body carry no summary.
+The `succeeded` event carries `review` (`not_run` with `reviews_not_run: []` when
 lenses are configured but no wave concluded; `overridden` after `override_open`).
 Decision handlers for `review_hold` live next to `gate_hold` in `lib/decision.sh`; the PR-body block is
 `mother_prbody_write_review` (`lib/prbody.sh`, `<!-- mother:review -->`). A lens with no side file after it

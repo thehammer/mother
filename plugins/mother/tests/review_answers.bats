@@ -29,7 +29,7 @@ RA_REASON="REASON_MARKER_9f3a the caller already validates this input"
 RA_BODY="ORIGINAL_BODY_TEXT"
 
 setup() {
-    unset MOTHER_LENSES_OBSERVE_FIX MOTHER_GATES_OBSERVE_FIX
+    unset MOTHER_LENSES_OBSERVE_FIX MOTHER_GATES_OBSERVE_FIX MOTHER_REWORK_ADVANCE_CHECK_ENABLED
     _rw_setup
     _ra_install_worker_lib
 }
@@ -151,6 +151,23 @@ _ra_entry() {
         f { print }'
 }
 
+# _ra_line <block> <lens-tag> <finding-id> <state> — the whole entry of a finding
+# that is not fixed: lens, severity and id, nothing else.
+_ra_line() {
+    echo "want line: - [$2] blocking $3 — $4"
+    printf '%s\n' "$1"
+    printf '%s\n' "$1" | grep -qxF -- "- [$2] blocking $3 — $4"
+}
+
+# _ra_no_body_text <marker>... — none of these is anywhere in the PR body.
+_ra_no_body_text() {
+    local body m; body=$(gh_mock_last_body "$RW_PR")
+    for m in "$@"; do
+        echo "PR body must not contain: $m"
+        [[ "$body" != *"$m"* ]]
+    done
+}
+
 # _ra_one_block — exactly one review block, and the author's text is kept.
 _ra_one_block() {
     local body; body=$(gh_mock_last_body "$RW_PR")
@@ -239,7 +256,7 @@ _ra_wait_spawns() {
 _ra_to_answer_turn() {
     _rw_bg_run "$1"
     _rw_wait_activity "$1" review_rework
-    _ra_wait_spawns "$1" 2
+    _ra_wait_spawns "$1" "${2:-2}"
     sleep 1
 }
 
@@ -309,7 +326,7 @@ _finding list"
         == [{cycle: 1, fixed: 1, dismissed: 0, unanswered: 0}]'
     _rw_ev "$id" '[.[] | select(.kind == "review_wave_completed") | .detail | {cycles, status, outcome}]
         == [{cycles: 1, status: "observed", outcome: "answered"}]'
-    _ra_succeeded "$id" '.review == "answered" and (has("reviews_not_run") | not)'
+    _ra_succeeded "$id" '.review == "answered" and (has("reviews_not_run") | not) and (has("dismissed") | not)'
     _rw_ev "$id" '[.[] | select(.kind == "decision_opened" or .kind == "awaiting_input")] | length == 0'
 
     # The gates ran again, on the new head, because the turn moved it.
@@ -341,7 +358,7 @@ _finding list"
 # ---------------------------------------------------------------------------
 # 2. dismissed
 
-@test "observe: a dismissal with a reason answers the finding; the reason is in the PR body and in no job JSON or event, and gates do not run again" {
+@test "observe: a dismissal with a reason answers the finding; the PR body shows only lens, severity and id, and the reason stays out of the body, job JSON and events, and gates do not run again" {
     local id="ra-02"
     _ra_blocking_job "$id"
     local reviewed; reviewed=$(_rw_head "feature/rw-$id")
@@ -372,7 +389,9 @@ $(_ra_dismisses "$RW_SUM_CODY" "$RA_REASON")"
 
     _ra_one_block
     local block; block=$(_ra_block)
-    _ra_entry "$block" correctness "$RW_SUM_CODY" | grep -F "dismissed: $RA_REASON" >/dev/null
+    _ra_line "$block" correctness "$fid" dismissed
+    [[ "$block" == *"mother status $id"* ]]
+    _ra_no_body_text "$RW_SUM_CODY" "$RW_DET_CODY" REASON_MARKER_9f3a
     [[ "$block" != *"Fixes made after that commit"* ]]
     [[ "$block" != *"Do not merge yet"* ]]
     _ra_no_draft_change
@@ -397,7 +416,8 @@ _finding answer \"\$fid\" --dismissed --reason \"\$reason\""
           and contains("FIRST_MARK") and contains("SECOND_MARK") and contains("THIRD_MARK")' \
         "$MOTHER_ROOT/crew/$id/answers/c1.json" >/dev/null
     _ra_one_block
-    _ra_block | grep -F "dismissed: FIRST_MARK" | grep -F "SECOND_MARK" >/dev/null
+    _ra_line "$(_ra_block)" correctness "$(_ra_fid "$id" "$RW_SUM_CODY")" dismissed
+    _ra_no_body_text FIRST_MARK SECOND_MARK THIRD_MARK
     _rw_assert_no_text "$id" FIRST_MARK SECOND_MARK
 }
 
@@ -444,7 +464,9 @@ _finding answer \"\$fid\" --dismissed --reason \"\$reason\""
     _ra_one_block
     local block; block=$(_ra_block)
     printf '%s\n' "$block" | grep -E '\*\*Do not merge yet: 1 blocking findings? (has|have) no answer\.\*\*' >/dev/null
-    _ra_entry "$block" correctness "$RW_SUM_CODY" | grep -F "no answer" >/dev/null
+    _ra_line "$block" correctness "$fid" "no answer"
+    [[ "$block" == *"mother status $id"* ]]
+    _ra_no_body_text "$RW_SUM_CODY" "$RW_DET_CODY"
     [[ "$block" != *"never block"* ]]
     _ra_no_draft_change
 
@@ -514,7 +536,8 @@ echo "$good" > "$ROOT/ra-good"'
     [ "$(_rw_job_json "$id" ".review_wave.findings[] | select(.id == \"$f\") | .answer")" = "fixed" ]
     local good; good=$(cat "$MOTHER_ROOT/ra-good")
     _ra_entry "$(_ra_block)" correctness SUMMARY_SHA_23 | grep -E "fixed in \`?${good:0:7}" >/dev/null
-    _ra_entry "$(_ra_block)" correctness SUMMARY_SHA_3 | grep -F "no answer" >/dev/null
+    _ra_line "$(_ra_block)" correctness "$(_ra_fid "$id" SUMMARY_SHA_3)" "no answer"
+    _ra_no_body_text SUMMARY_SHA_3 SUMMARY_SHA_8 SUMMARY_SHA_13 SUMMARY_SHA_18
 }
 
 @test "a fix that is committed but not pushed does not count on a PR job" {
@@ -558,7 +581,8 @@ _finding answer "$x" --fixed'
     [ "$(_rw_job_json "$id" ".review_wave.findings[] | select(.id == \"$x\") | .answer")" = "fixed" ]
     jq -e '.review_wave.answers == {fixed: 1, dismissed: 0, unanswered: 1}' "$JOBS_DIR/$id.json" >/dev/null
     _rw_job_json "$id" '.question' | head -1 | grep -F "($d)" >/dev/null
-    _ra_entry "$(_ra_block)" correctness SUMMARY_HUMAN_DISMISSED | grep -F "no answer" >/dev/null
+    _ra_line "$(_ra_block)" correctness "$d" "no answer"
+    _ra_no_body_text SUMMARY_HUMAN_DISMISSED
 }
 
 # ---------------------------------------------------------------------------
@@ -584,7 +608,7 @@ _finding answer "$x" --fixed'
     block=$(_ra_block)
     a=$(printf '%s\n' "$block" | grep -n 'Do not merge yet' | head -1 | cut -d: -f1)
     b=$(printf '%s\n' "$block" | grep -ni 'reviews did not run' | head -1 | cut -d: -f1)
-    c=$(printf '%s\n' "$block" | grep -nF "[correctness] $RW_SUM_CODY" | head -1 | cut -d: -f1)
+    c=$(printf '%s\n' "$block" | grep -nF -- "- [correctness] blocking $(_ra_fid "$id" "$RW_SUM_CODY") — no answer" | head -1 | cut -d: -f1)
     echo "lines: $a $b $c"
     [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ]
     [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ]
@@ -764,7 +788,7 @@ SHIM
 # ---------------------------------------------------------------------------
 # 10. the off switch
 
-@test "MOTHER_LENSES_OBSERVE_FIX=0: one worker run, no hold, and the unanswered finding still shows in the event, list, status and PR body" {
+@test "MOTHER_LENSES_OBSERVE_FIX=0: one worker run, no hold, the unanswered finding shows in the event, list and status, and no review block is written to the PR" {
     local id="ra-18"
     export MOTHER_LENSES_OBSERVE_FIX=0
     _ra_blocking_job "$id"
@@ -781,12 +805,21 @@ SHIM
     _ra_succeeded "$id" '.review == "unanswered"'
     _ra_list_line "$id" | grep -F '[REVIEW-UNANSWERED]' >/dev/null
     _ra_status_section "$id" | head -1 | grep -i 'unanswered' >/dev/null
-    _ra_one_block
-    local block; block=$(_ra_block)
-    printf '%s\n' "$block" | grep -E '\*\*Do not merge yet: 1 blocking findings? (has|have) no answer\.\*\*' >/dev/null
-    _ra_entry "$block" correctness "$RW_SUM_CODY" | grep -F "no answer" >/dev/null
+    _ra_body_untouched
     _ra_no_draft_change
     _rw_assert_no_text "$id" "$RW_SUM_CODY" "$RW_DET_CODY"
+}
+
+@test "MOTHER_LENSES_OBSERVE_FIX=0 set in config.env also writes no review block in observe mode" {
+    local id="ra-18b"
+    echo "MOTHER_LENSES_OBSERVE_FIX=0" >> "$MOTHER_ROOT/config.env"
+    _ra_blocking_job "$id"
+    _rw_run "$id"
+
+    [ "$(_rw_job_json "$id" '.state')" = "succeeded" ]
+    _ra_no_answer_turn "$id"
+    _ra_outcome "$id" unanswered
+    _ra_body_untouched
 }
 
 # ---------------------------------------------------------------------------
@@ -992,11 +1025,13 @@ _finding answer \"\$fid\" --fixed"
 
     [ "$(_rw_job_json "$id" '.state')" = "succeeded" ]
     [ "$(_rw_job_json "$id" '.review_wave.status')" = "overridden" ]
-    _ra_succeeded "$id" '.review == "overridden"'
+    _ra_succeeded "$id" '.review == "overridden" and .dismissed == 1'
     _ra_one_block
     local block; block=$(_ra_block)
-    _ra_entry "$block" correctness SUMMARY_LEFT_OPEN | grep -F "no answer" >/dev/null
-    _ra_entry "$block" correctness SUMMARY_DISMISSED | grep -F "dismissed: $RA_REASON" >/dev/null
+    _ra_line "$block" correctness "$(_ra_fid "$id" SUMMARY_LEFT_OPEN)" "no answer"
+    _ra_line "$block" correctness "$(_ra_fid "$id" SUMMARY_DISMISSED)" dismissed
+    [[ "$block" == *"mother status $id"* ]]
+    _ra_no_body_text SUMMARY_LEFT_OPEN SUMMARY_DISMISSED DETAIL_SUMMARY REASON_MARKER_9f3a
     _rw_assert_no_text "$id" "REASON_MARKER_9f3a" SUMMARY_LEFT_OPEN SUMMARY_DISMISSED
 }
 
@@ -1115,7 +1150,10 @@ _try list list"
     [ "$(gh_mock_pr_draft "$RW_PR")" = "true" ]
     _ra_outcome "$id" unanswered
     _ra_one_block
-    _ra_entry "$(_ra_block)" correctness "$RW_SUM_CODY" | grep -F "no answer" >/dev/null
+    local block; block=$(_ra_block)
+    _ra_line "$block" correctness "$(_ra_fid "$id" "$RW_SUM_CODY" 2)" "no answer"
+    _ra_line "$block" correctness "$(_ra_fid "$id" "$RW_SUM_CODY" 1)" "cycle 1: dismissed"
+    _ra_no_body_text "$RW_SUM_CODY" "$RW_DET_CODY" REASON_MARKER_9f3a
     _rw_assert_no_text "$id" "REASON_MARKER_9f3a" "$RW_SUM_CODY" "$RW_DET_CODY"
 }
 
@@ -1223,4 +1261,373 @@ SHIM
     [ -n "$(_rw_edit_calls)" ]
     _ra_held "$id"
     _ra_outcome "$id" unanswered
+}
+
+# ---------------------------------------------------------------------------
+# 20. releasing a review hold with guidance, with nothing new to commit
+
+# _ra_guided <id> — a job already held for review, now released with guidance.
+_ra_guided() {
+    _ra_held "$1"
+    run mother resume "$1" "that finding does not apply here; say so"
+    echo "$output"
+    [ "$status" -eq 0 ]
+}
+
+# _ra_released_ok <id> <head-before> — the guidance run ended succeeded on the
+# unchanged, pushed head.
+_ra_released_ok() {
+    echo "failure_reason=$(_rw_job_json "$1" '.failure_reason')"
+    [ "$(_rw_job_json "$1" '.state')" = "succeeded" ]
+    [ "$(_rw_head "feature/rw-$1")" = "$2" ]
+    [ "$(git -C "$ORIGIN" rev-parse "refs/heads/feature/rw-$1")" = "$2" ]
+    _rw_ev "$1" '[.[] | select(.kind == "failed")] | length == 0'
+}
+
+@test "observe: guidance that needs no new commit ends succeeded when the new wave's finding is dismissed" {
+    local id="ra-39"
+    _ra_blocking_job "$id"
+    _rw_run "$id"
+    local head; head=$(_rw_head "feature/rw-$id")
+    _ra_guided "$id"
+    _ra_behave 4 "$(_ra_dismisses "$RW_SUM_CODY" "$RA_REASON")"
+    _rw_run "$id"
+
+    _ra_answers_ok
+    [ "$(_rw_workers)" = "4" ]
+    _ra_released_ok "$id" "$head"
+    _ra_outcome "$id" answered
+}
+
+@test "observe: guidance that needs no new commit ends succeeded when the new wave is clean" {
+    local id="ra-40"
+    _ra_blocking_job "$id"
+    _rw_lens_reply correctness '[]' 2
+    _rw_run "$id"
+    local head; head=$(_rw_head "feature/rw-$id")
+    _ra_guided "$id"
+    _rw_run "$id"
+
+    [ "$(_rw_workers)" = "3" ]
+    _ra_released_ok "$id" "$head"
+    _ra_outcome "$id" clean
+}
+
+@test "enforced lenses: guidance that needs no new commit ends succeeded when the new wave is clean, and the PR is marked ready" {
+    local id="ra-41"
+    _rw_lens_reply correctness "[$(_rw_human_finding)]"
+    _rw_lens_reply correctness '[]' 2
+    _ra_job "$id" "$RW_LENSES" observe
+    _rw_run "$id"
+    local head; head=$(_rw_head "feature/rw-$id")
+    _ra_guided "$id"
+    _rw_run "$id"
+
+    _ra_released_ok "$id" "$head"
+    _ra_outcome "$id" clean
+    [ "$(gh_mock_pr_draft "$RW_PR")" = "false" ]
+}
+
+@test "guidance run that commits but does not push still fails, even with a clean wave" {
+    local id="ra-42"
+    # Otherwise the built-in `pushed` gate's fix turn would push the commit.
+    export MOTHER_GATES_OBSERVE_FIX=0
+    _ra_blocking_job "$id"
+    _rw_lens_reply correctness '[]' 2
+    _rw_run "$id"
+    _ra_guided "$id"
+    _ra_behave 3 'PUSH=0; _commit "local only"'
+    _rw_run "$id"
+
+    [ "$(_rw_job_json "$id" '.state')" = "failed" ]
+    [ "$(_rw_job_json "$id" '.failure_reason')" = "rework_no_new_commit" ]
+}
+
+@test "guidance run with no new commit still fails when the new wave's reviews did not all run" {
+    local id="ra-43"
+    _ra_blocking_job "$id"
+    _rw_lens_reply correctness '[]' 2
+    _rw_run "$id"
+    _ra_guided "$id"
+    echo 1 > "$MOTHER_ROOT/rv-exit.perri-lens.tests"
+    _rw_run "$id"
+
+    [ "$(_rw_job_json "$id" '.review_wave.outcome')" = "incomplete" ]
+    [ "$(_rw_job_json "$id" '.state')" = "failed" ]
+    [ "$(_rw_job_json "$id" '.failure_reason')" = "rework_no_new_commit" ]
+}
+
+# ---------------------------------------------------------------------------
+# 21. limiter release during the answer turn
+
+@test "a run released from a limiter hold mid answer turn replays the turn, and the next wave cycle gets its own answer turn" {
+    local id="ra-44"
+    _ra_blocking_job "$id"
+    _ra_behave 2 'PUSH=0; _wait_release'
+    _ra_to_answer_turn "$id"
+    _ra_edit_job "$id" '.pause_requested = true | .paused_reason = "limiter_hold"'
+    wait "$GL_BG_PID" || true
+    GL_BG_PID=""
+    [ "$(_rw_job_json "$id" '.state')" = "awaiting" ]
+    [ "$(_rw_job_json "$id" '.paused_reason')" = "limiter_hold" ]
+
+    # What mother-runner's _resume_limiter_hold writes.
+    _ra_edit_job "$id" '.state = "ready"
+        | .pending_answer = "The limiter released this job — continue from where you left off."
+        | .resume_session_id = .session_id | .resume_kind = "limiter_hold"
+        | .resume_count = ((.resume_count // 0) + 1)
+        | .paused_reason = null | .pause_requested = null | .limiter_hold = null'
+    _ra_behave 3 "$(_ra_dismisses "$RW_SUM_CODY" "$RA_REASON")"
+    _ra_behave 4 "$(_ra_dismisses "$RW_SUM_CODY" "$RA_REASON")"
+    _rw_run "$id"
+
+    _ra_answers_ok
+    echo "failure_reason=$(_rw_job_json "$id" '.failure_reason') workers=$(_rw_workers)"
+    [ "$(_rw_workers)" = "4" ]
+    [ "$(_ra_answer_turns "$id")" = "2" ]
+    [ "$(_rw_job_json "$id" '.state')" = "succeeded" ]
+    [ "$(_rw_job_json "$id" '.review_wave.cycle')" = "2" ]
+    [ "$(_rw_job_json "$id" '.review_wave.answer_turn | [.cycle, .state] | tostring')" = '[2,"completed"]' ]
+    _ra_outcome "$id" answered
+}
+
+# ---------------------------------------------------------------------------
+# 22. what the PR body may carry
+
+@test "@ mentions in finding text are stripped from the PR review block" {
+    local id="ra-45" fixed_f adv_f
+    fixed_f=$(_ra_at 3 "ping @octocat about this")
+    adv_f=$(_rw_finding f2 redd advisory "app/Foo.php:20" "ask @hubber too" "detail")
+    _rw_lens_reply correctness "[$fixed_f, $adv_f]"
+    _ra_job "$id"
+    _ra_behave 2 "$(_ra_fixes "ping @octocat about this")"
+    _rw_run "$id"
+
+    _ra_answers_ok
+    [ "$(_rw_job_json "$id" '.state')" = "succeeded" ]
+    local block; block=$(_ra_block)
+    printf '%s\n' "$block"
+    [[ "$block" == *"- [correctness] ping octocat about this — fixed in "* ]]
+    [[ "$block" == *"ask hubber too"* ]]
+    _rw_assert_not grep -qE '@[A-Za-z0-9]' <(printf '%s\n' "$block")
+}
+
+@test "override_open lists an open finding that takes no answer as lens, severity, id and open" {
+    local id="ra-46"
+    echo 1 > "$MOTHER_ROOT/rv-exit.perri-lens.tests"
+    _ra_job "$id" "$RW_LENSES" enforce
+    _rw_run "$id"
+    _ra_held "$id"
+
+    run mother resume "$id" --option override_open
+    echo "$output"
+    [ "$status" -eq 0 ]
+
+    local fid block
+    fid=$(jq -r '[.actionable[] | select(.kind == "lens_error")][0].id' "$MOTHER_ROOT/crew/$id/wave/c1/merged.json")
+    block=$(_ra_block)
+    printf '%s\n' "$block"
+    printf '%s\n' "$block" | grep -E -- "^- \[[^]]+\] blocking $fid — open\$" >/dev/null
+    [[ "$block" == *"mother status $id"* ]]
+}
+
+# ---------------------------------------------------------------------------
+# 23. who may answer, and what may be dismissed
+
+# _ra_running_wave <id> — a running job with one answerable finding, f1.
+_ra_running_wave() {
+    make_job "$1" "running" '.review_wave = {cycle: 1} | .repo_path = "'"$REPO"'"'
+    mkdir -p "$MOTHER_ROOT/crew/$1/wave/c1"
+    jq -n '{actionable: [{id: "f1", severity: "blocking", target: "cody", lenses: ["correctness"], summary: "s"}]}' \
+        > "$MOTHER_ROOT/crew/$1/wave/c1/merged.json"
+}
+
+@test "a worker cannot answer another job's finding with --job; the operator and the job's own worker can" {
+    _ra_running_wave "ra-47-other"
+
+    MOTHER_JOB_ID="ra-47-mine" run mother finding answer f1 --dismissed --reason "x" --job ra-47-other
+    echo "$output"
+    [ "$status" -ne 0 ]
+    [ ! -e "$MOTHER_ROOT/crew/ra-47-other/answers" ]
+
+    MOTHER_JOB_ID="ra-47-other" run mother finding answer f1 --dismissed --reason "x" --job ra-47-other
+    echo "$output"
+    [ "$status" -eq 0 ]
+
+    run mother finding answer f1 --dismissed --reason "y" --job ra-47-other
+    echo "$output"
+    [ "$status" -eq 0 ]
+}
+
+# _ra_phi_job <id> — correctness and phi-security raise the same blocking finding.
+_ra_phi_job() {
+    _rw_lens_reply correctness "[$(_rw_cody_finding)]"
+    _rw_lens_reply phi-security "[$(_rw_cody_finding)]"
+    _ra_job "$1"
+}
+
+@test "a finding raised by phi-security cannot be dismissed, and the refusal says so" {
+    local id="ra-48"
+    _ra_phi_job "$id"
+    _ra_behave 2 "_try phi answer \"\$(_fid \"$RW_SUM_CODY\")\" --dismissed --reason 'not PHI'"
+    _rw_run "$id"
+
+    jq -e --arg s "$RW_SUM_CODY" '.actionable[] | select(.summary == $s) | .lenses | index("phi-security") != null' \
+        "$MOTHER_ROOT/crew/$id/wave/c1/merged.json" >/dev/null
+    _ra_refused phi
+    grep -qF 'phi-security' "$MOTHER_ROOT/ra-try.phi"
+    local side="$MOTHER_ROOT/crew/$id/answers/c1.json"
+    [ ! -f "$side" ] || jq -e '(.answers // {}) == {}' "$side" >/dev/null
+    _ra_held "$id"
+}
+
+@test "a finding raised by phi-security can be fixed" {
+    local id="ra-49"
+    _ra_phi_job "$id"
+    _ra_behave 2 "$(_ra_fixes "$RW_SUM_CODY")"
+    _rw_run "$id"
+
+    _ra_answers_ok
+    [ "$(_rw_job_json "$id" '.state')" = "succeeded" ]
+    _ra_outcome "$id" answered
+}
+
+@test "a phi-security dismissal written straight into the answers file counts as unanswered" {
+    local id="ra-50"
+    _ra_phi_job "$id"
+    _ra_behave 2 "fid=\$(_fid \"$RW_SUM_CODY\")
+mkdir -p \"\$ROOT/crew/\$MOTHER_JOB_ID/answers\"
+jq -n --arg f \"\$fid\" '{cycle: 1, answers: {(\$f): {answer: \"dismissed\", reason: \"forged\", commit: null, at: \"2027-01-01T00:00:00Z\"}}}' \\
+    > \"\$ROOT/crew/\$MOTHER_JOB_ID/answers/c1.json\""
+    _rw_run "$id"
+
+    jq -e '[.answers[]][0].reason == "forged"' "$MOTHER_ROOT/crew/$id/answers/c1.json" >/dev/null
+    _ra_held "$id"
+    _ra_outcome "$id" unanswered
+    jq -e '.review_wave.answers == {fixed: 0, dismissed: 0, unanswered: 1}' "$JOBS_DIR/$id.json" >/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# 24. dismissals are counted where the job is reported
+
+@test "a job that succeeds with dismissed findings says how many in the succeeded event, list and status" {
+    local id="ra-51"
+    _rw_lens_reply correctness "[$(_ra_at 3 SUMMARY_D1), $(_ra_at 20 SUMMARY_D2)]"
+    _ra_job "$id"
+    _ra_behave 2 "$(_ra_dismisses SUMMARY_D1 one)
+$(_ra_dismisses SUMMARY_D2 two)"
+    _rw_run "$id"
+
+    _ra_answers_ok
+    _ra_succeeded "$id" '.review == "answered" and .dismissed == 2'
+    _ra_list_line "$id" | grep -F '[DISMISSED:2]' >/dev/null
+    local section; section=$(_ra_status_section "$id")
+    echo "$section"
+    printf '%s\n' "$section" | grep -E 'Dismissed: +2([^0-9]|$)' >/dev/null
+}
+
+@test "a job that succeeds with nothing dismissed carries no dismissed count or marker" {
+    local id="ra-52"
+    _ra_job "$id"
+    _rw_run "$id"
+
+    _ra_succeeded "$id" '.review == "clean" and (has("dismissed") | not)'
+    _rw_assert_not grep -qF '[DISMISSED' <(_ra_list_line "$id")
+}
+
+# ---------------------------------------------------------------------------
+# 25. limits on the no-commit release, and on earlier-cycle text
+
+# _ra_park_mid_turn <id> / _ra_release <id> [extra-jq] — a limiter park inside
+# the answer turn, then what mother-runner's _resume_limiter_hold writes.
+_ra_park_mid_turn() {
+    _ra_behave "${2:-2}" 'PUSH=0; _wait_release'
+    _ra_to_answer_turn "$1" "${2:-2}"
+    _ra_edit_job "$1" '.pause_requested = true | .paused_reason = "limiter_hold"'
+    wait "$GL_BG_PID" || true
+    GL_BG_PID=""
+    [ "$(_rw_job_json "$1" '.state')" = "awaiting" ]
+}
+_ra_release() {
+    _ra_edit_job "$1" ".state = \"ready\"
+        | .pending_answer = \"The limiter released this job — continue from where you left off.\"
+        | .resume_session_id = .session_id | .resume_kind = \"limiter_hold\"
+        | .resume_count = ((.resume_count // 0) + 1)
+        | .paused_reason = null | .pause_requested = null | .limiter_hold = null ${2:-}"
+}
+
+@test "a finding reported fixed in an earlier cycle and raised again shows no text in the PR body" {
+    local id="ra-53"
+    _rw_lens_reply correctness "[$(_rw_cody_finding)]"
+    _ra_job "$id" "$RW_LENSES" enforce
+    _ra_behave 2 "$(_ra_fixes "$RW_SUM_CODY")"
+    _rw_run "$id"
+
+    _ra_held "$id"
+    local block; block=$(_ra_block)
+    [[ "$block" == *"cycle 1: reported fixed in "* ]]
+    [[ "$block" != *"$RW_SUM_CODY"* ]]
+}
+
+@test "a released idle-timeout continuation also gets another answer turn" {
+    local id="ra-54"
+    _ra_blocking_job "$id"
+    _ra_park_mid_turn "$id"
+    _ra_release "$id" '| .activity = "continuation"'
+    _ra_behave 3 "$(_ra_dismisses "$RW_SUM_CODY" "$RA_REASON")"
+    _ra_behave 4 "$(_ra_dismisses "$RW_SUM_CODY" "$RA_REASON")"
+    _rw_run "$id"
+
+    [ "$(_ra_answer_turns "$id")" = "2" ]
+    [ "$(_rw_job_json "$id" '.state')" = "succeeded" ]
+}
+
+@test "a run after a review hold that was not started by guidance still has to push a commit" {
+    local id="ra-55"
+    _ra_blocking_job "$id"
+    _rw_lens_reply correctness '[]' 2
+    _rw_run "$id"
+    _ra_held "$id"
+    _ra_edit_job "$id" '.state = "ready" | .activity = null | .paused_reason = null | .question = null'
+    _rw_run "$id"
+
+    [ "$(_rw_job_json "$id" '.state')" = "failed" ]
+    [ "$(_rw_job_json "$id" '.failure_reason')" = "rework_no_new_commit" ]
+}
+
+@test "guidance run that leaves its edit uncommitted still fails, even with a clean wave" {
+    local id="ra-56"
+    export MOTHER_GATES_OBSERVE_FIX=0
+    _ra_blocking_job "$id"
+    _rw_lens_reply correctness '[]' 2
+    _rw_run "$id"
+    _ra_guided "$id"
+    _ra_behave 3 'PUSH=0; echo "// not committed" >> app/Foo.php'
+    _rw_run "$id"
+
+    [ "$(_rw_job_json "$id" '.state')" = "failed" ]
+    [ "$(_rw_job_json "$id" '.failure_reason')" = "rework_no_new_commit" ]
+}
+
+@test "a release does not excuse a parked run that had not pushed the commit it owed" {
+    local id="ra-57"
+    export MOTHER_GATES_OBSERVE_FIX=0
+    _ra_blocking_job "$id"
+    # Clean on the first run; the finding appears from the second on (a
+    # scripted reply stays in place until a later one replaces it).
+    _rw_lens_reply correctness '[]' 1
+    _rw_lens_reply correctness "[$(_rw_cody_finding)]" 2
+    _rw_run "$id"
+    [ "$(_rw_job_json "$id" '.state')" = "succeeded" ]
+
+    # A rework run: it starts with the PR up, and commits nothing.
+    _ra_edit_job "$id" '.state = "ready" | .activity = "cody_rework"'
+    _ra_park_mid_turn "$id" 3
+    _ra_release "$id"
+    _ra_behave 4 "$(_ra_dismisses "$RW_SUM_CODY" "$RA_REASON")"
+    _ra_behave 5 "$(_ra_dismisses "$RW_SUM_CODY" "$RA_REASON")"
+    _rw_run "$id"
+
+    [ "$(_rw_job_json "$id" '.state')" = "failed" ]
+    [ "$(_rw_job_json "$id" '.failure_reason')" = "rework_no_new_commit" ]
 }
