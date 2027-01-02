@@ -56,6 +56,7 @@ read -r -d '' CONTRACT_TABLE <<'JSON'
     "lens_skipped":         ["reviewer", "lens", "reason"],
     "claims_verified":      ["verified", "refuted", "unverified"],
     "review_wave_completed": ["cycles", "status"],
+    "review_answers_recorded": ["cycle", "fixed", "dismissed", "unanswered"],
     "review_rework_started": ["cycle", "session_id", "findings"],
     "decision_opened":      ["decision_id", "kind", "options"],
     "decision_resolved":    ["decision_id", "option", "source"],
@@ -84,7 +85,8 @@ read -r -d '' CONTRACT_TABLE <<'JSON'
     "criteria_source": ["checklist", "ledger"],
     "progress_stage": ["build", "rework", "gates", "review", "present", "done"],
     "crew_activity_running":  ["gating", "gate_fix", "review_wave", "review_rework"],
-    "crew_activity_awaiting": ["gate_hold", "review_hold"]
+    "crew_activity_awaiting": ["gate_hold", "review_hold"],
+    "review_outcome": ["unanswered", "not_run", "incomplete", "not_applicable", "answered", "clean", "overridden"]
   },
   "job_required": ["id", "state", "repo", "isolation", "title", "created_at"],
   "job_timestamps": ["created_at", "started_at", "finished_at"],
@@ -156,6 +158,7 @@ def in_enum($v; $name): $tbl.enums[$name] | any(. == $v);
                               end)
                           else empty end),
                          enum($j; "criteria_source"; "criteria_source"; $w),
+                         enum($j.review_wave; "outcome"; "review_outcome"; "\($w).review_wave"),
                          ((($j.attention // [])[]?) as $a | enum($a; "reason"; "attention"; "\($w).attention")),
                          enum($j.last_answer; "source"; "source"; "\($w).last_answer"),
                          enum($j.last_answer; "option"; "option"; "\($w).last_answer"),
@@ -183,6 +186,8 @@ def in_enum($v; $name): $tbl.enums[$name] | any(. == $v);
                     (if $t == "progress_updated" then prog($d; $t) else empty end),
                     (if $t == "gate_result" then enum($d; "result"; "gate_result"; $t) else empty end),
                     (if $t == "lens_skipped" then enum($d; "reason"; "skip_reason"; $t) else empty end),
+                    (if $t == "review_wave_completed" then enum($d; "outcome"; "review_outcome"; $t) else empty end),
+                    (if $t == "succeeded" then enum($d; "review"; "review_outcome"; $t) else empty end),
                     (if $t == "attention_raised" or $t == "attention_cleared" or $t == "attention_acked"
                      then enum($d; "reason"; "attention"; $t) else empty end),
                     (if $t == "attention_acked" or $t == "decision_resolved" or $t == "gates_overridden" or $t == "resumed"

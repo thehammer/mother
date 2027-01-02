@@ -129,8 +129,8 @@ for display and routing.
 | `running` | `gating` | Mother is running the repo's quality gates on the head commit; the previous `activity` is restored afterwards |
 | `running` | `gate_fix` | enforce mode: the worker's same session (`--resume`) is fixing red blocking gates (attempt n/N); `mother list` shows `[GATES-FIXING]` |
 | `running` | `review_wave` | HC-14: adherence and the selected lenses are reviewing the gated commit (before `gh pr ready`) |
-| `running` | `review_rework` | HC-14: the worker's same session (`--resume`) is addressing blocking wave findings (cycle n of `cycle_cap`) |
-| `awaiting` | `review_hold` | HC-14: a human-blocking finding, a lens error, a second adherence fail or the wave cycle cap; `paused_reason: review_hold`, a `review_hold` decision (`resume_with_guidance`, `override_open`, `cancel`) and `decision_awaiting` attention |
+| `running` | `review_rework` | HC-14: the worker's same session (`--resume`) is addressing blocking wave findings (enforce: cycle n of `cycle_cap`; observe: the one answer turn) |
+| `awaiting` | `review_hold` | HC-14: a human-blocking finding, a lens error, a second adherence fail or the wave cycle cap (enforce), or blocking findings with no answer (observe); `paused_reason: review_hold`, a `review_hold` decision (`resume_with_guidance`, `override_open`, `cancel`) and `decision_awaiting` attention |
 | `awaiting` | `gate_hold` | enforce mode: blocking gates still red after `max_attempts`; `paused_reason: gate_hold`, a `gate_hold` decision and `decision_awaiting` attention. Answer with `mother resume <id> "<guidance>"` or `--option escalate\|override_open\|cancel`; `mother status` shows `[GATES-HELD]` |
 | `awaiting` | `limiter_hold` | L4: the job's boundary hold outlasted `MOTHER_LIMITER_HOLD_GRACE_S` with a quiet log (or at a phase boundary) and the worker was stopped; `paused_reason: limiter_hold`. Mother resumes it by itself (with its session) once the limiter admits it; no push notification. `mother resume` works too |
 | `awaiting` | `operator_hold` | Mother held a failed job instead of escalating it (see "Failure routing"); `.question` names the next commands. Act with `resume`, `retry`, `reconcile`, or `cancel` |
@@ -189,7 +189,7 @@ Escalation bumps the job up this ladder (cap: 2 escalations):
 | `gates_live` | object\|null | `{attempt, max_attempts, started_at, head_sha}` while the gates run (set with `activity: gating`, `null` when they finish); the status line's "which gate" comes from it plus `crew/<id>/gates/<attempt>/current.json` (`{name, index, total, started_at}`, written by `mother_gates_run` before each check). |
 | `skip_gates_once` | object\|null | `{by, at}` set by `mother resume --skip-gates`; consumed (and `gates_skipped` emitted) by the next run that would gate. |
 | `resume_session_id` | string | Set by the `gate_hold` `resume_with_guidance` hook. The next run resumes that session (`--resume`) with `pending_answer` as its prompt (fresh fallback if it can't), then clears it. |
-| `review_wave` | object | HC-14, written by `mother-run-job`'s `_run_review_wave`: `{mode, cycle, cycle_cap, status: running\|shipped\|held\|observed\|overridden\|stopped, decision, budget_usd, spent_usd, over_budget, head_sha, posture, pending_reviewers[], lenses[{reviewer, lens, state: pending\|running\|done\|skipped\|error, skip_reason, findings{blocking, advisory}, cost_usd, examined_files, budget_usd, refuted}], adherence{state, verdict, cost_usd}, coverage_gaps, claims{verified, refuted, unverified}, cycles[{cycle, reviewers, pending_reviewers, decision}]}`. States, counts and costs only: finding text, claim quotes and adherence notes stay in `$MOTHER_ROOT/crew/<id>/wave/c<N>/` and `crew/<id>/adherence/c<N>.json`. `spent_usd` (lens spend), `cycle` numbering and `cycles` carry over across runs; the cycle cap is per run. |
+| `review_wave` | object | HC-14, written by `mother-run-job`'s `_run_review_wave`: `{mode, cycle, cycle_cap, status: running\|shipped\|held\|observed\|overridden\|stopped, decision, budget_usd, spent_usd, over_budget, head_sha, posture, pending_reviewers[], lenses[{reviewer, lens, state: pending\|running\|done\|skipped\|error, skip_reason, findings{blocking, advisory}, cost_usd, examined_files, budget_usd, refuted}], adherence{state, verdict, cost_usd}, coverage_gaps, claims{verified, refuted, unverified}, cycles[{cycle, reviewers, pending_reviewers, decision}]}`. States, counts and costs only: finding text, claim quotes and adherence notes stay in `$MOTHER_ROOT/crew/<id>/wave/c<N>/` and `crew/<id>/adherence/c<N>.json`. `spent_usd` (lens spend), `cycle` numbering and `cycles` carry over across runs; the cycle cap is per run. Also `outcome` (`unanswered\|not_run\|incomplete\|not_applicable\|answered\|clean`), `findings[{id, lenses, target, answer: fixed\|dismissed\|unanswered, commit}]`, `answers{fixed, dismissed, unanswered}`, `not_run[{lens, reason: posture\|budget\|error\|merge_error}]` and `answer_turn{cycle, state: started\|completed\|not_started, head_moved?}`; see "Review wave". Finding text and dismissal reasons are only in `crew/<id>/answers/c<N>.json`, the PR body and the worker's prompts. |
 | `last_answer` | object | `{source, session, agent, option, at}` of the most recent `mother resume` / broker `answer`. `source` is `nostromo_app`, `cli` or `broker_client`; `option` is null for a plain-text answer to a decision-less job. |
 
 ### Kill switches
@@ -231,6 +231,7 @@ All background behaviours can be disabled without redeploying:
 - `MOTHER_ADHERENCE_MAX_RUNS_PER_SHA=N` — adherence review spawns per job per PR head SHA before the runner flags the job for attention instead of looping (default: 3). `MOTHER_ADHERENCE_LOOP_THRESHOLD=N` (default 5) — reviews per hour on one job above which the `adherence_loop` needs-attention item / `mother doctor` warning appears.
 - `MOTHER_ADHERENCE_REVIEW_TIMEOUT=N` — backstop on one whole `mother adherence-review` run by the runner (default: 2400; rate-limit waits of up to ~900s plus the LLM run can legitimately take ~25 min). On expiry `_bounded_run` kills the review's whole process tree (recursive `pgrep -P`: TERM root then descendants, `MOTHER_BOUNDED_KILL_GRACE_S` (2) grace, then KILL), so no `claude`/`gh` child is orphaned. A timeout is inconclusive and **does not consume a `MOTHER_ADHERENCE_MAX_RUNS_PER_SHA` attempt** (the pre-review bump is rolled back); it increments `adherence_consecutive_timeouts` (reset by a conclusive pass/fail). `MOTHER_ADHERENCE_MAX_CONSECUTIVE_TIMEOUTS=N` (default 5) timeouts in a row stop retrying: `adherence_capped` event (`reason: consecutive_timeouts`) and `needs_attention.reason = adherence_timeout_capped`.
 - `MOTHER_LENSES_ENABLED=0` — disable the HC-14 review wave: jobs with a `lenses` crew section behave as repos without one (gates, then `gh pr ready`, then post-PR adherence).
+- `MOTHER_LENSES_OBSERVE_FIX=0` — observe-mode lenses only (environment or `config.env`): no answer turn, no `review_hold` for unanswered blocking findings and no review block in the PR body. The outcome is still recorded and shown.
 - `MOTHER_ADHERENCE_EFFORT=<low|medium|high|xhigh|max>` — pass `--effort` to the adherence-review `claude` invocation. Unset (default) means no `--effort` flag, i.e. today's behavior.
 - `MOTHER_TEARDOWN_PROBE_FAILED_MAX_DEFERRALS=N` — stalled passes before a `worktree_probe_failed` teardown is flagged (default: 2, about two hourly sweeps). Other stall reasons use `MOTHER_TEARDOWN_MAX_DEFERRALS`.
 - `MOTHER_TEARDOWN_PR_OPEN_ATTENTION_DAYS=N` — days a teardown may wait on an open PR before it is listed under needs-attention (default: 7).
@@ -1002,7 +1003,31 @@ true), where: any|sandbox (default any), timeout_s 1..3600 (default 900), hint <
 `_with_lock "$job_file"` (adherence-review --pre-ready writes the same file under the same lock), then
 `mother merge-findings --wave`, then `findings_exit_decision` on blocking findings + adherence. `continue` →
 `_wave_rework` (`_spawn_and_wait resume`, `$RUNNER_DIR/<id>.reviewfix.<n>.md`), `_finalize_pr_url`,
-`_run_gates`, next cycle; `block_human`/cap → `_wave_hold`; `ship` → `_wave_ship`. Observe mode always ships.
+`_run_gates`, next cycle; `block_human`/cap → `_wave_hold`; `ship` → `_wave_ship`. Every path that concludes calls
+`_wave_conclude` first (answers checked, then `outcome`).
+
+**Answers (`lib/review_answers.sh`).** Blocking actionable findings (not `lens_error`, `merge_error`, `coverage_gap`;
+one filter there) need an answer: `mother finding answer <id> --fixed [--commit SHA] | --dismissed --reason TEXT`,
+accepted only while the job is `running`, for the current cycle, stored in `crew/<id>/answers/c<N>.json` (not in
+`wave/c<N>/`, which the merge clears). Mother checks form, not correctness: `fixed` needs a commit on HEAD, not an
+ancestor of the reviewed head, and (PR jobs) on origin (`mother_remote_contains_commit`); `dismissed` needs a reason and
+is refused for `target: human` and for any finding from the `phi-security` lens (checked again when Mother reads the
+answers file), and a worker can answer only its own job's findings. **Observe** (`_wave_observe`): after the one cycle, one answer turn (`_wave_turn`, shared
+with the enforce rework; `review_rework_started` `purpose: "answer"`), gates again if HEAD moved, then
+unanswered → `_wave_hold unanswered`, else `_wave_ship`. No turn under conservative posture,
+`MOTHER_LENSES_OBSERVE_FIX=0`, an API-error result (nothing is presented or held), or a continuation that already has
+`answer_turn`. A limiter release or checkpoint resume gets the turn again: the replayed turn answers the old cycle,
+not the wave that follows. A gate hold after the turn still records the answers and the PR block.
+Lenses are not re-run. Reviews that did not run never hold. Observe never changes draft state, and leaves the PR body
+alone for `clean` / `not_applicable`, and entirely under `MOTHER_LENSES_OBSERVE_FIX=0`. The PR body may be public:
+it shows the summary only of a `fixed` finding, otherwise lens, severity and id; no dismissal reasons; `@` stripped.
+A success with dismissals shows the count (`succeeded.dismissed`, `[DISMISSED:N]`, `mother status`).
+**No-commit release** (`.review_wave.no_commit_ok`): a run started by guidance on a `review_hold`, or released from a
+limiter park in an answer turn whose parked run had already met the advance check (`answer_turn.advanced`), passes the
+rework-advance check without a new commit when its wave ships `clean` or `answered`, no tracked file is left modified
+and HEAD is on origin. A retry or rework run drops the flag. Earlier cycles' entries in the PR body carry no summary.
+The `succeeded` event carries `review` (`not_run` with `reviews_not_run: []` when
+lenses are configured but no wave concluded; `overridden` after `override_open`).
 Decision handlers for `review_hold` live next to `gate_hold` in `lib/decision.sh`; the PR-body block is
 `mother_prbody_write_review` (`lib/prbody.sh`, `<!-- mother:review -->`). A lens with no side file after it
 exits gets an `error` side file (merge then reports it as a human-blocking `lens_error`).

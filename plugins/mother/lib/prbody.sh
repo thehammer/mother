@@ -92,49 +92,116 @@ mother_prbody_write_gates() {
     return "$rc"
 }
 
-# mother_prbody_review_block <merged-json-file|""> <review-wave-json> [override 0|1]
-# Prints the markdown body of the `review` block (HC-14): one line per
-# actionable advisory as `- [<lens>] <severity>: <summary>` (coverage gaps as
-# `[coverage]`), and the refuted-claim count. With override=1 the open blocking
-# findings are listed too, as advisories (the operator chose to open the PR
-# with them). Finding summaries go to GitHub here; never into job JSON/events.
+# mother_prbody_review_block <merged-json-file|""> <review-wave-json> [override 0|1] [answers-file]
+# Prints the markdown body of the `review` block (HC-14): a do-not-merge line
+# while blocking findings are unanswered, the reviews that did not run, every
+# blocking finding with its answer (the summary only for a fixed one; lens,
+# severity and id otherwise), one line per actionable advisory as
+# `- [<lens>] <severity>: <summary>` (coverage gaps as `[coverage]`) and the
+# refuted-claim count. With override=1 (the operator opened it anyway) the other
+# open blocking items are listed too. The repo may be public, so dismissal
+# reasons and the text of open findings stay in Mother's local records, and `@`
+# is stripped so nothing here mentions anyone.
 mother_prbody_review_block() {
-    local merged="${1:-}" wave="$2" override="${3:-0}" doc='{}'
+    local merged="${1:-}" wave="$2" override="${3:-0}" answers="${4:-}" doc='{}' earlier='[]' job=""
     [ -n "$merged" ] && [ -r "$merged" ] && doc=$(cat "$merged")
-    jq -rn --argjson m "$doc" --argjson w "$wave" --argjson ov "$override" '
+    if [ -n "$answers" ]; then
+        job=${answers%/answers/*}
+        job=${job##*/}
+        earlier=$(_prbody_earlier_answers "$answers" "$(printf '%s' "$wave" | jq -r '.cycle // 0')")
+    fi
+    jq -rn --argjson m "$doc" --argjson w "$wave" --argjson ov "$override" --arg job "$job" --argjson e "$earlier" "$_MOTHER_ANSWERABLE_JQ"'
+        def oneline: gsub("[\r\n]+"; " ");
         def lenstag: if .kind == "coverage_gap" then "coverage"
                      elif .kind == "lens_error" then (.location // "lens")
                      else ((.lenses // []) | if length == 0 then "review" else join(",") end) end;
         def text: if .kind == "coverage_gap" then "\(.location) was not examined by any lens"
                   elif .kind == "lens_error" then "lens did not complete (\(.reason // "error"))"
-                  else (.summary // .detail // "(no summary)") | gsub("[\r\n]+"; " ") end;
-        ($m.actionable // []) as $a
-        | [$a[] | select(.severity == "advisory")] as $adv
-        | (if $ov == 1 then [$a[] | select(.severity == "blocking")] else [] end) as $open
-        | ($ov == 1 and ($w.adherence.verdict // "") == "fail") as $adh_open
+                  else (.summary // .detail // "(no summary)") | oneline end;
+        ($m.actionable // []) as $act
+        | [$act[] | select(.severity == "advisory")] as $adv
+        | [$act[] | select(is_answerable)] as $blk
+        | (if $ov == 1 then [$act[] | select(.severity == "blocking" and (is_answerable | not))] else [] end) as $open
+        | (($ov == 1 or $w.status == "held") and ($w.adherence.verdict // "") == "fail") as $adh_open
         | (($w.lenses // []) | map(select(.state != "skipped") | .reviewer)) as $ran
         | (($w.lenses // []) | map(select(.state == "skipped") | "\(.reviewer) (\(.skip_reason // "-"))")) as $skipped
-        | "### Mother review wave",
+        | ($w.not_run // []) as $nr
+        | ([$w.findings[]? | select(.answer == "unanswered")] | length) as $un
+        | def withheld: "- [\(lenstag)] \(.severity) \(.id)";
+          def entry:
+              .id as $id
+              | ([$w.findings[]? | select(.id == $id)] | first) as $f
+              | if $f.answer == "fixed" then "- [\(lenstag)] \(text) — fixed in \(($f.commit // "")[0:7])"
+                elif $f.answer == "dismissed" then "\(withheld) — dismissed"
+                else "\(withheld) — no answer" end;
+          "### Mother review wave",
           "",
-          (if $ov == 1 then "**Opened with open review findings (operator override); they are listed below as advisories.**", "" else empty end),
-          (if $w.mode == "observe" then "_Observe mode: findings are recorded, never block._", "" else empty end),
+          (if $ov == 1 then "**Opened with open review findings (operator override); they are listed below.**", ""
+           elif $w.outcome == "unanswered" and $un > 0 then
+              "**Do not merge yet: \($un) blocking \(if $un == 1 then "finding has" else "findings have" end) no answer.**", ""
+           else empty end),
+          (if ($nr | length) > 0 then
+              "**" + (if any($w.lenses[]?; .state == "done") then "Some reviews did not run" else "Reviews did not run" end)
+              + ": \($nr | map("\(.lens) (\(.reason))") | join(", ")).**", ""
+           else empty end),
+          (if $w.mode == "observe" then "_Observe mode: each blocking finding gets one answer turn; the lenses are not run again._", "" else empty end),
           "_Cycle \($w.cycle // 1); reviewers: \((["archie:adherence"] + $ran) | join(", "))"
             + (if ($skipped | length) > 0 then "; skipped: \($skipped | join(", "))" else "" end)
             + ". Refuted claims: \(($m.refuted // []) | length) (never sent to the worker)._",
           "",
-          (if ($open | length) + ($adv | length) == 0 and ($adh_open | not) then "No advisories."
+          (if ($blk | length) + ($open | length) + ($adv | length) == 0 and ($adh_open | not) then
+             (if ($nr | length) == 0 then "No advisories." else empty end)
            else
-             ($open[] | "- [\(lenstag)] advisory: \(text) (open blocking finding)"),
+             ($blk[] | entry),
+             ($open[] | "\(withheld) — open"),
              (if $adh_open then "- [adherence] advisory: the plan-adherence review did not pass (see `mother status`)" else empty end),
              ($adv[] | "- [\(lenstag)] \(.severity): \(text)")
-           end)'
+           end),
+          (if ($e | length) > 0 then
+              "", "Answered in earlier cycles (reviewed again since):",
+              ($e[] | if .answer == "dismissed" then "- [\(.lenses)] blocking \(.id) — cycle \(.cycle): dismissed"
+                      else "- [\(.lenses)] blocking \(.id) — cycle \(.cycle): reported fixed in \(.commit[0:7])" end)
+           else empty end),
+          (if $w.mode == "observe"
+              and (any($w.findings[]?; .answer == "fixed")
+                   or ($w.answer_turn.head_moved == true and $w.answer_turn.cycle == $w.cycle)) then
+              "", "Reviewed at \(($w.head_sha // "")[0:7]). Fixes made after that commit were not reviewed again by the lenses."
+           else empty end),
+          (if $job != "" then "", "Full finding text: `mother status \($job)`." else empty end)
+        | gsub("@+(?=[A-Za-z0-9_-])"; "")'
 }
 
-# mother_prbody_write_review <pr-url> <merged-json-file|""> <review-wave-json> [override 0|1]
+# _prbody_earlier_answers <current-answers-file> <current-cycle> — the answers
+# given in earlier cycles, with each finding's lens and summary from that
+# cycle's merged findings.
+_prbody_earlier_answers() {
+    local dir k=1 out='[]' file merged
+    dir=$(dirname "$1")
+    while [ "$k" -lt "$2" ]; do
+        file="$dir/c$k.json"
+        merged="$dir/../wave/c$k/merged.json"
+        if [ -s "$file" ] && [ -r "$merged" ]; then
+            out=$(jq -c --argjson k "$k" --argjson out "$out" --slurpfile m "$merged" '
+                .answers as $a
+                | $out + [($m[0].actionable // [])[] | select($a[.id] != null)
+                    | {cycle: $k, id, lenses: ((.lenses // []) | join(",")),
+                       answer: $a[.id].answer, commit: ($a[.id].commit // "")}]' "$file" 2>/dev/null) \
+                || out='[]'
+        fi
+        k=$((k + 1))
+    done
+    printf '%s' "$out"
+}
+
+# mother_prbody_write_review <pr-url> <merged-json-file|""> <review-wave-json> [override 0|1] [answers-file]
 mother_prbody_write_review() {
     local url="$1" block_file rc
+    # With the observe fix turned off, observe mode writes nothing to the PR.
+    if [ "$(printf '%s' "$3" | jq -r '.mode // ""')" = "observe" ] && [ "$(mother_lenses_observe_fix)" = "0" ]; then
+        return 0
+    fi
     block_file=$(mktemp "${TMPDIR:-/tmp}/mother-review-block.XXXXXX") || return 1
-    mother_prbody_review_block "$2" "$3" "${4:-0}" >"$block_file" 2>/dev/null || { rm -f "$block_file"; return 1; }
+    mother_prbody_review_block "$2" "$3" "${4:-0}" "${5:-}" >"$block_file" 2>/dev/null || { rm -f "$block_file"; return 1; }
     mother_prbody_upsert "$url" review "$block_file"
     rc=$?
     rm -f "$block_file"

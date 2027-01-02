@@ -3,7 +3,7 @@
 Broker transcripts that show Nostromo (and any other client) what the headless-crew producers put
 on the wire. The contract itself is documented in `docs/design.md`, "Headless crew contract (Phase 1)".
 
-**Recorded** by `plugins/mother/scripts/record-contract-fixtures.sh` at `8fd283d`, re-recorded 2026-10-24 on `8d55c3b` for the new `base_sha` job key; re-run it after any
+**Recorded** by `plugins/mother/scripts/record-contract-fixtures.sh` at `8fd283d`, re-recorded 2026-10-24 on `8d55c3b` for the new `base_sha` job key and 2027-01-01 for review-wave outcomes and answers; re-run it after any
 contract change (`tests/contract.bats` fails when the committed files no longer match a fresh recording).
 
 The script runs each scenario through the real `mother add`, `mother-run-job`, `mother-usage progress-tick`

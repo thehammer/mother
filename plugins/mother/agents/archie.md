@@ -116,7 +116,8 @@ Use lower tiers only for trivially small, well-scoped tasks.
   `correctness`, `phi-security`, `tests`, `ops-infra`; an unknown name fails `mother add`, and `phi-security`
   is forced on for PHI repos whatever the plan says. Lenses and gates only run in a repo whose base ref has a
   `.mother/crew.yml` (check with `git show <base>:.mother/crew.yml`); without one these keys do nothing
-  useful, so don't promise a lens review in the plan. Security, wire and data-handling slices should add
+  useful, so don't promise a lens review in the plan. In `lenses.mode: observe` the worker gets one turn to fix
+  or dismiss each blocking finding (`mother finding answer`), and an unanswered one holds the job. Security, wire and data-handling slices should add
   `correctness` + `phi-security` (+ `tests`); small low-risk slices should not pay for lenses.
 - **`gates: {max_attempts: N}`** (integer 1-5): how many times the worker may fix failing gates before
   Mother holds the job with options. The gates themselves are defined in `.mother/crew.yml`, never in the

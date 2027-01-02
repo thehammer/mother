@@ -557,6 +557,7 @@ Defaults preserve current behavior — every variable is optional.
 | `MOTHER_BACKOFF_JITTER_PCT` | `20` | Random extra delay, 0..N% of the base |
 | `MOTHER_BACKOFF_RETRY_AFTER_MAX_S` | `3600` | Ceiling on a `retry-after` the API gives, so a bogus value cannot stall the queue |
 | `MOTHER_BACKOFF_MAX_S` | `900` | Wall-clock a job may spend backing off (since `backoff_first_at`) before it is held for the operator; also the longest a reviewer waits on the shared pause |
+| `MOTHER_LENSES_OBSERVE_FIX` | `1` | In `lenses.mode: observe`, blocking review findings get one answer turn (`mother finding answer`), and findings still unanswered hold the job `review_hold` ("Do not merge yet: ..."). `0` turns off the turn, the hold and the PR-body review block; the outcome is still recorded and shown (`mother list` / `status`, the `succeeded` event) |
 | `MOTHER_REVIEW_RATELIMIT_RETRIES` | `2` | Re-spawns of a rate-limited lens / pipeline reviewer (each after waiting on the pause) before it is recorded as an error |
 | `MOTHER_GOCACHE_MAX_GB` | `10` | `mother gc` runs `go clean -cache` when the Go build cache is larger than this and no job is running |
 | `MOTHER_GC_ENABLED` | `1` | Run `mother gc` in the hourly sweep and on low disk (`0` to disable) |
